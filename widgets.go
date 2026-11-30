@@ -54,8 +54,8 @@ func accentLink(c *ui.Context, key, label string, pal *Palette) ui.Element {
 
 func statusIndicator(c *ui.Context, status string, isLight bool) ui.Element {
 	info := statusInfo(status, isLight)
-	return ui.Row(c).Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Box(c).Size(6, 6).Radius(3).Background(info.dot)
+	return ui.Row(c).Height(sf(20)).Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Box(c).Size(5, 5).Radius(2.5).Background(info.dot)
 		ui.Text(c, info.name).FontSize(sf(10.5)).FontWeight(500).TextColor(info.text).SingleLine()
 	})
 }

@@ -89,10 +89,11 @@ func (a *app) sidebar(c *ui.Context, pal *Palette) {
 
 		a.allSourcesItem(c, pal)
 
-		ui.Row(c).Padding(2, 6, 6, 6).Margin(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-			sectionLabel(c, "原表目录", pal)
+		ui.Row(c).Padding(2, 6, 10, 8).Margin(6, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "原表目录").FontSize(sf(10.5)).FontWeight(600).TextColor(pal.TextMuted)
 			ui.Spacer(c)
-			ui.Textf(c, "%d 份", len(a.books)).FontSize(sf(10.5)).TextColor(pal.TextFaint).SingleLine()
+			ui.Textf(c, "%d 份", len(a.books)).FontSize(sf(10)).FontFeatures("tnum").
+				TextColor(pal.TextFaint).SingleLine()
 		})
 
 		ui.Scroll(c).Grow(1).Gap(1).Children(func() {
@@ -107,63 +108,58 @@ func (a *app) sidebar(c *ui.Context, pal *Palette) {
 }
 
 func (a *app) sidebarHeader(c *ui.Context, pal *Palette) {
-	ui.Row(c).Height(40).Padding(0, 4).Gap(10).AlignItems(ui.Center).Children(func() {
-		if appIconSource != nil {
-			ui.Image(c, appIconSource).Size(30, 30).Radius(7)
-		} else {
-			ui.Box(c).Size(30, 30).Center().Radius(7).Background(pal.Accent).Children(func() {
-				ui.Text(c, "ML").FontSize(sf(10)).Bold().TextColor(pal.AccentText)
-			})
-		}
-		ui.Column(c).Gap(1).Children(func() {
-			ui.Text(c, "电气柜元件库").FontSize(sf(14)).FontWeight(600).TextColor(pal.Text).SingleLine()
-			ui.Text(c, "器件与手册").FontSize(sf(10)).TextColor(pal.TextFaint).SingleLine()
+	ui.Column(c).Gap(10).Children(func() {
+		ui.Row(c).Height(sf(34)).Padding(0, 2).Gap(10).AlignItems(ui.Center).Children(func() {
+			if appIconSource != nil {
+				ui.Image(c, appIconSource).Size(sf(26), sf(26)).Radius(uiRadius)
+			} else {
+				ui.Box(c).Size(sf(26), sf(26)).Center().Radius(uiRadius).Background(pal.Accent).Children(func() {
+					ui.Text(c, "ML").FontSize(sf(9.5)).Bold().TextColor(pal.AccentText)
+				})
+			}
+			ui.Text(c, "电气柜元件库").FontSize(sf(14.5)).FontWeight(600).
+				LetterSpacing(-0.2).TextColor(pal.Text).SingleLine()
 		})
+		ui.Divider(c).Background(pal.BorderSubtle)
 	})
 }
 
-// navItem is the single row shape of the sidebar: a marker rail on the left,
-// an optional glyph, the label, and a count. Selected and hovered states only
-// change the surface, never the layout.
-func (a *app) navItem(c *ui.Context, pal *Palette, key string, selected bool, iconName, label string, count int) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Height(32).Padding(0, 8, 0, 10).Gap(9).
-		Radius(7).AlignItems(ui.Center).Label(label)
-	switch {
-	case selected:
-		b.Background(pal.SurfaceActive)
-	case b.Hovered():
+// navItem is one line of the sheet's table of contents. The workbooks are a
+// real sequence, so each carries its ordinal in the drawing's margin; the
+// chosen one takes a solid rule and the blueprint blue. Nothing shifts on
+// hover.
+func (a *app) navItem(c *ui.Context, pal *Palette, key string, selected bool, ordinal, label string, count int) ui.Element {
+	b := ui.ButtonBase(c.Key(key)).Height(sf(30)).Padding(0, 10, 0, 8).Gap(9).
+		Radius(uiRadius).AlignItems(ui.Center).Label(label)
+	if selected {
+		b.Background(pal.AccentCyanBg)
+	} else if b.Hovered() {
 		b.Background(pal.SurfaceHover)
 	}
 	b.Children(func() {
-		rail := pal.Accent
-		if !selected {
-			rail = pal.Border
-		}
-		ui.Box(c).Width(2).Height(16).Radius(1).Background(rail)
-		glyphColor := pal.TextFaint
+		rule := pal.Border
+		ordinalColor := pal.TextFaint
 		textColor := pal.TextMuted
 		countColor := pal.TextFaint
 		if selected {
-			glyphColor = pal.AccentCyan
+			rule = pal.Accent
+			ordinalColor = pal.Accent
 			textColor = pal.Text
 			countColor = pal.TextMuted
 		}
-		if iconName != "" {
-			if ic := icon(iconName); ic != nil {
-				ui.Icon(c, ic).FontSize(sf(14)).TextColor(glyphColor)
-			}
-		}
-		ui.Text(c, label).FontSize(sf(12.5)).FontWeight(500).
+		ui.Box(c).Width(2).Height(sf(14)).Background(rule)
+		ui.Text(c, ordinal).FontSize(sf(10)).FontFeatures("tnum").
+			TextColor(ordinalColor).Width(sf(20)).Shrink(0).SingleLine()
+		ui.Text(c, label).FontSize(sf(12)).FontWeight(500).
 			TextColor(textColor).Grow(1).SingleLine()
-		ui.Textf(c, "%s", formatInt(count)).FontSize(sf(10.5)).
+		ui.Textf(c, "%s", formatInt(count)).FontSize(sf(10)).FontFeatures("tnum").
 			TextColor(countColor).SingleLine()
 	})
 	return b
 }
 
 func (a *app) allSourcesItem(c *ui.Context, pal *Palette) {
-	b := a.navItem(c, pal, "nav:all", a.workbookSel == -1, "layout-dashboard",
-		"全部器件", a.summary.Total)
+	b := a.navItem(c, pal, "nav:all", a.workbookSel == -1, "00", "全部器件", a.summary.Total)
 	if b.Clicked() {
 		a.workbookSel = -1
 		a.sheetSel = -1
@@ -174,7 +170,7 @@ func (a *app) allSourcesItem(c *ui.Context, pal *Palette) {
 func (a *app) renderSidebarItem(c *ui.Context, index int, pal *Palette) {
 	book := &a.books[index]
 	b := a.navItem(c, pal, "source:"+book.SourceFile, a.workbookSel == index,
-		"", originalTableName(book.SourceFile), book.Count)
+		fmt.Sprintf("%02d", index+1), originalTableName(book.SourceFile), book.Count)
 	if b.Clicked() {
 		a.workbookSel = index
 		a.sheetSel = -1
@@ -183,20 +179,18 @@ func (a *app) renderSidebarItem(c *ui.Context, index int, pal *Palette) {
 }
 
 func (a *app) sidebarFooter(c *ui.Context, pal *Palette) {
-	ui.Column(c).Padding(0, 2).Gap(7).Children(func() {
-		ui.Row(c).Gap(2).Children(func() {
-			if syncBtn := quietButton(c, "footer-sync", "同步原表", "rotate-cw", pal); syncBtn.Clicked() {
+	ui.Column(c).Padding(2, 8, 2, 10).Gap(4).Children(func() {
+		ui.Textf(c, "%d 份原表 · %d 个工作表", a.summary.Files, a.summary.Sheets).
+			FontSize(sf(10)).FontFeatures("tnum").TextColor(pal.TextFaint).SingleLine()
+		ui.Text(c, "上次同步 "+valueOr(formatImportedAt(a.summary.ImportDate), "—")).
+			FontSize(sf(10)).FontFeatures("tnum").TextColor(pal.TextFaint).SingleLine()
+		ui.Row(c).Gap(14).AlignItems(ui.Center).Margin(4, 0, 0, 0).Children(func() {
+			if syncBtn := accentLink(c, "footer-sync", "同步原表", pal); syncBtn.Clicked() {
 				a.triggerSync(c, false)
 			}
-			if libBtn := quietButton(c, "footer-library", "手册 "+formatInt(a.pdfScanner.Count()), "file-down", pal); libBtn.Clicked() {
+			if libBtn := accentLink(c, "footer-library", "手册文件", pal); libBtn.Clicked() {
 				a.openFileList()
 			}
-		})
-		ui.Column(c).Padding(8, 8, 2, 8).Gap(2).Children(func() {
-			ui.Textf(c, "%d 份原表 · %d 个工作表", a.summary.Files, a.summary.Sheets).
-				FontSize(sf(10)).TextColor(pal.TextFaint).SingleLine()
-			ui.Text(c, "上次同步 "+valueOr(formatImportedAt(a.summary.ImportDate), "—")).
-				FontSize(sf(10)).TextColor(pal.TextFaint).SingleLine()
 		})
 	})
 }
@@ -333,26 +327,29 @@ func (a *app) searchPlaceholder() string {
 // draws a scroll bar over its own content.
 func (a *app) scopeStrip(c *ui.Context, pal *Palette) {
 	book := a.selectedBook()
-	ui.Row(c).Height(42).Padding(0, 20).AlignItems(ui.Center).Gap(10).
+	if book == nil && !a.filterActive() {
+		return
+	}
+	ui.Row(c).Height(sf(38)).Padding(0, 20).AlignItems(ui.Center).Gap(8).
 		BorderWidth(0, 0, 1, 0).BorderColor(pal.BorderSubtle).
 		Background(pal.AppBg).Children(func() {
 		if book != nil {
 			a.ensureSheetChoice(book)
-			ui.Text(c, "工作表").FontSize(sf(11)).FontWeight(500).
-				TextColor(pal.TextFaint).Shrink(0)
+			ui.Text(c, "工作表").FontSize(sf(10.5)).FontWeight(600).
+				TextColor(pal.TextMuted).Shrink(0)
 			prev := iconButton(c, "chevron-left", "上一个工作表", pal)
 			if prev.Clicked() {
 				a.stepSheet(-1)
 			}
 			if ui.Combobox(c, &a.sheetChoice, a.sheetChoices).
-				Label("工作表").Width(260).Changed() {
+				Label("工作表").Width(250).Changed() {
 				a.chooseSheet(a.sheetChoice)
 			}
 			next := iconButton(c, "chevron-right", "下一个工作表", pal)
 			if next.Clicked() {
 				a.stepSheet(1)
 			}
-			ui.Text(c, a.sheetSummary(book)).FontSize(sf(11)).TextColor(pal.TextFaint).SingleLine()
+			ui.Text(c, a.sheetSummary(book)).FontSize(sf(10.5)).TextColor(pal.TextFaint).SingleLine()
 		}
 		ui.Spacer(c)
 		a.activeFilterChipsRow(c, pal)
@@ -728,16 +725,19 @@ var resultColumns = []tableColumn{
 // body so the two stay aligned.
 const columnSpacing float32 = 8
 
+// tableHeader is the drawing's column rule: one hairline above the figures,
+// titles in the same size as the body, set apart by weight and colour only.
 func (a *app) tableHeader(c *ui.Context, pal *Palette) ui.Element {
-	return ui.Row(c.Key("table-header")).Height(34).Padding(0, 20).
-		Gap(columnSpacing).AlignItems(ui.Center).Clip().Background(pal.MainBg).
-		BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Children(func() {
+	return ui.Row(c.Key("table-header")).Height(sf(32)).Padding(0, 20).
+		Gap(columnSpacing).AlignItems(ui.Center).Clip().
+		BorderWidth(1, 0, 1, 0).BorderColor(pal.BorderSubtle).
+		Background(pal.MainBg).Children(func() {
 		for _, col := range resultColumns {
 			if col.mode != "" {
 				a.sortColumnHeader(c, col, pal)
 				continue
 			}
-			t := ui.Text(c, col.label).FontSize(sf(10.5)).FontWeight(500).
+			t := ui.Text(c, col.label).FontSize(sf(10.5)).FontWeight(600).
 				TextColor(pal.TextFaint).SingleLine()
 			if col.width == 0 {
 				t.Grow(1)
@@ -765,22 +765,17 @@ func (a *app) sortColumnHeader(c *ui.Context, col tableColumn, pal *Palette) {
 		box.Width(col.width)
 	}
 	box.Children(func() {
-		h := ui.ButtonBase(c.Key("col:"+col.label)).Height(24).Padding(0, 4).
-			Radius(5).AlignItems(ui.Center).Justify(ui.Start).
+		h := ui.ButtonBase(c.Key("col:"+col.label)).Height(sf(24)).Padding(0, 0).
+			Radius(0).AlignItems(ui.Center).Justify(ui.Start).
 			Label("按 " + col.label + " 排序")
-		if active {
-			// Only the colour and the arrow mark the active sort; a filled
-			// header would compete with the selected row.
-			h.Background(ui.Color{})
-		} else if h.Hovered() {
-			h.Background(pal.SurfaceHover)
-		}
 		textColor := pal.TextFaint
 		if active {
-			textColor = pal.Accent
+			textColor = pal.Text
+		} else if h.Hovered() {
+			textColor = pal.TextMuted
 		}
 		h.Children(func() {
-			ui.Text(c, col.label).FontSize(sf(10.5)).FontWeight(500).
+			ui.Text(c, col.label).FontSize(sf(10.5)).FontWeight(600).
 				TextColor(textColor).SingleLine()
 			if active {
 				iconName := "arrow-up"
@@ -832,15 +827,15 @@ func (a *app) resultRow(row ui.ListRow, pal *Palette) {
 	if selected {
 		background = pal.RowSelected
 	}
-	r := ui.Row(c.Key(fmt.Sprintf("result:%d", p.ID))).Height(42).
+	r := ui.Row(c.Key(fmt.Sprintf("result:%d", p.ID))).Height(sf(38)).
 		Padding(0, 20).Gap(columnSpacing).AlignItems(ui.Center).
 		Background(background)
 	if selected {
-		// A left rail marks the chosen row without shifting its cells: it is
-		// painted over the row's edge, not laid out inside it.
-		left := pal.Accent
+		// The chosen row takes a solid rule in the margin, painted over the
+		// row's edge so the cells never shift.
+		rule := pal.Accent
 		r.DrawOver(func(p *ui.Painter, rect ui.Rect) {
-			p.Fill(ui.Rect{X: rect.X, Y: rect.Y, W: 2, H: rect.H}, left, 0)
+			p.Fill(ui.Rect{X: rect.X, Y: rect.Y, W: 2, H: rect.H}, rule, 0)
 		})
 	}
 	if !selected && r.Hovered() {
@@ -851,20 +846,19 @@ func (a *app) resultRow(row ui.ListRow, pal *Palette) {
 		if bhs == "" {
 			bhs = "未编号"
 		}
-		ui.Text(c, bhs).Font("monospace").FontSize(sf(11.5)).FontWeight(600).
-			TextColor(pal.AccentCyan).Width(98).SingleLine()
-
-		nameColor := pal.Text
-		if selected {
-			nameColor = pal.Text
+		bhsText := ui.Text(c, bhs).FontFeatures("tnum").FontSize(sf(11.5)).FontWeight(600).
+			TextColor(pal.Text).Width(98).SingleLine()
+		if p.Status == "obsolete" {
+			bhsText.TextColor(pal.TextMuted)
 		}
-		ui.Row(c).Grow(1).MinWidth(120).Gap(6).AlignItems(ui.Center).Clip().Children(func() {
-			ui.Text(c, p.Name()).FontSize(sf(12.5)).FontWeight(500).
-				TextColor(nameColor).Shrink(1).SingleLine()
+
+		ui.Row(c).Grow(1).MinWidth(120).Gap(8).AlignItems(ui.Center).Clip().Children(func() {
+			nameColor := pal.Text
 			if p.Discontinued {
-				ui.Text(c, "弃用").FontSize(sf(9.5)).FontWeight(600).
-					TextColor(pal.WarningText).Shrink(0).SingleLine()
+				nameColor = pal.TextMuted
 			}
+			ui.Text(c, p.Name()).FontSize(sf(12)).FontWeight(500).
+				TextColor(nameColor).Shrink(1).SingleLine()
 		})
 
 		ui.Text(c, valueOr(p.Spec, "—")).FontSize(sf(11.5)).
@@ -882,14 +876,11 @@ func (a *app) resultRow(row ui.ListRow, pal *Palette) {
 				ui.Text(c, "—").FontSize(sf(10.5)).TextColor(pal.TextFaint)
 				return
 			}
-			b := ui.ButtonBase(c.Key(fmt.Sprintf("pdf-count:%d", p.ID))).Height(22).
-				Padding(0, 6).Radius(5).AlignItems(ui.Center).Label("查看数据手册")
+			b := ui.ButtonBase(c.Key(fmt.Sprintf("pdf-count:%d", p.ID))).Height(sf(22)).
+				Padding(0, 4).Radius(uiRadius).AlignItems(ui.Center).Label("查看数据手册")
 			b.Children(func() {
-				if ic := icon("file-down"); ic != nil {
-					ui.Icon(c, ic).FontSize(sf(11)).TextColor(pal.Accent)
-				}
 				ui.Textf(c, "%d", len(pdfs)).FontSize(sf(10.5)).FontWeight(600).
-					TextColor(pal.Accent)
+					FontFeatures("tnum").TextColor(pal.Accent)
 			})
 			if b.Hovered() {
 				b.Background(pal.AccentCyanBg)
@@ -1415,15 +1406,14 @@ func (a *app) datasheetCard(c *ui.Context, p *Part, pal *Palette) {
 		})
 
 		if len(matchedPDFs) == 0 {
-			ui.Column(c).Gap(6).Padding(10, 12).Radius(7).Background(pal.Surface).
-				Border(1, pal.BorderSubtle).Children(func() {
-				ui.Text(c, "没有匹配到 PDF 手册").FontSize(sf(11.5)).TextColor(pal.TextMuted)
-				metaText(c, "匹配文件名中的零件号：'"+valueOr(p.BHSNo, "-")+"'", pal)
-				ui.Row(c).Gap(10).Margin(2, 0, 0, 0).Children(func() {
-					if cfg := accentLink(c, "btn:cfg-pdf-inline", "配置手册目录", pal); cfg.Clicked() {
+			ui.Column(c).Gap(3).Children(func() {
+				ui.Text(c, "没有匹配的手册").FontSize(sf(11.5)).TextColor(pal.TextMuted)
+				metaText(c, "文件名需包含零件号 "+valueOr(p.BHSNo, "-"), pal)
+				ui.Row(c).Gap(14).Margin(2, 0, 0, 0).Children(func() {
+					if cfg := accentLink(c, "btn:cfg-pdf-inline", "配置目录", pal); cfg.Clicked() {
 						a.openDatasheetSettings()
 					}
-					if sync := accentLink(c, "btn:sync-pdf-inline", "同步手册索引", pal); sync.Clicked() {
+					if sync := accentLink(c, "btn:sync-pdf-inline", "同步索引", pal); sync.Clicked() {
 						a.scanDatasheetsAsync(true)
 					}
 				})
@@ -1542,7 +1532,7 @@ func (a *app) settingsDatasheetTab(c *ui.Context, pal *Palette) {
 				ui.Text(c, "正在扫描…").FontSize(sf(10)).TextColor(pal.Accent)
 			}
 		})
-		ui.Column(c).Children(func() {
+		ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
 			statuses := a.pdfScanner.Status()
 			if len(statuses) == 0 {
 				ui.Row(c).Padding(8, 10).Children(func() {
@@ -1636,7 +1626,7 @@ func (a *app) settingsExcelTab(c *ui.Context, pal *Palette) {
 
 func (a *app) settingsGeneralTab(c *ui.Context, pal *Palette) {
 	sectionLabel(c, "外观与界面", pal)
-	ui.Column(c).Background(pal.Surface).Children(func() {
+	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, "外观").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
@@ -1700,7 +1690,7 @@ func (a *app) settingsGeneralTab(c *ui.Context, pal *Palette) {
 	})
 
 	ui.Row(c).Margin(8, 0, 0, 0).Children(func() { sectionLabel(c, "状态栏", pal) })
-	ui.Column(c).Background(pal.Surface).Children(func() {
+	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, "常驻状态栏").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
@@ -1746,7 +1736,7 @@ func (a *app) settingsGeneralTab(c *ui.Context, pal *Palette) {
 	})
 
 	ui.Row(c).Margin(8, 0, 0, 0).Children(func() { sectionLabel(c, "原始表格", pal) })
-	ui.Column(c).Background(pal.Surface).Children(func() {
+	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, "使用密码打开原表").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
@@ -1796,7 +1786,7 @@ func (a *app) settingsGeneralTab(c *ui.Context, pal *Palette) {
 	})
 
 	ui.Row(c).Margin(8, 0, 0, 0).Children(func() { sectionLabel(c, "数据手册", pal) })
-	ui.Column(c).Background(pal.Surface).Children(func() {
+	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, "以只读方式打开 PDF").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)

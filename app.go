@@ -55,6 +55,7 @@ type app struct {
 	sheetChoicesSig                                          *ui.Signal[[]string]
 	syncResultSig                                            *ui.Signal[*SyncResult]
 	fileListRowsSig                                          *ui.Signal[[]fileRow]
+	colWidthsSig                                             *ui.Signal[[7]float32]
 
 	searchEl     ui.Element
 	detailScroll *ui.ScrollState
@@ -81,13 +82,55 @@ var (
 		"Vacuum Generator": "真空发生器", "Valve": "阀门", "Wiring Book": "接线手册", "Wire Channel & DIN Rail": "线槽与导轨",
 	}
 	querySynonyms = map[string][]string{
-		"断路器": {"breaker", "空开", "circuit breaker"}, "空开": {"断路器", "breaker", "circuit breaker"},
-		"breaker": {"断路器", "空开"}, "端子": {"terminal", "wago", "万可"}, "terminal": {"端子", "wago"},
-		"继电器": {"relay", "contactor", "接触器"}, "relay": {"继电器", "接触器"}, "接触器": {"contactor", "relay", "继电器"},
-		"电源": {"power supply", "dc power", "24v"}, "变压器": {"transformer"}, "电机": {"motor", "马达"},
-		"马达": {"motor", "电机"}, "开关": {"switch"}, "传感器": {"sensor"}, "按钮": {"push button", "button"},
-		"铝板": {"aluminum", "plate", "anodized"}, "触摸屏": {"hmi", "touch panel", "display"},
-		"万可": {"wago"}, "西门子": {"siemens"}, "施耐德": {"schneider"}, "魏德米勒": {"weidmuller"}, "菲尼克斯": {"phoenix"},
+		"断路器":       {"breaker", "空开", "微断", "mcb", "mccb", "circuit breaker"},
+		"空开":        {"断路器", "微断", "breaker", "mcb", "circuit breaker"},
+		"微断":        {"断路器", "空开", "mcb", "circuit breaker"},
+		"breaker":   {"断路器", "空开", "微断", "mcb", "mccb"},
+		"mcb":       {"断路器", "空开", "微断", "circuit breaker"},
+		"端子":        {"terminal", "端子排", "wago", "万可"},
+		"端子排":       {"terminal", "端子", "terminal block"},
+		"terminal":  {"端子", "端子排", "wago"},
+		"继电器":       {"relay", "contactor", "接触器"},
+		"relay":     {"继电器", "接触器"},
+		"接触器":       {"contactor", "relay", "继电器"},
+		"contactor": {"接触器", "继电器"},
+		"电源":        {"power supply", "dc power", "psu", "开关电源", "24v"},
+		"开关电源":      {"power supply", "dc power", "psu", "电源"},
+		"psu":       {"power supply", "dc power", "电源"},
+		"变压器":       {"transformer"}, "transformer": {"变压器"},
+		"变频器":      {"inverter", "vfd", "drive", "frequency"},
+		"inverter": {"变频器", "vfd", "drive"},
+		"熔断器":      {"fuse", "保险丝", "熔芯"}, "保险丝": {"fuse", "熔断器"}, "fuse": {"熔断器", "保险丝"},
+		"线槽": {"cable duct", "wire channel", "duct", "槽"},
+		"导轨": {"din rail", "rail"}, "rail": {"导轨"},
+		"电机": {"motor", "马达"}, "马达": {"motor", "电机"}, "motor": {"电机", "马达"},
+		"开关": {"switch"}, "switch": {"开关"},
+		"限位": {"limit switch", "限位开关"}, "急停": {"emergency stop", "e-stop", "急停模块"},
+		"传感器": {"sensor", "光电", "接近开关", "proximity"}, "sensor": {"传感器"},
+		"光电": {"sensor", "photoelectric", "传感器"}, "接近开关": {"proximity", "inductive", "传感器"},
+		"编码器": {"encoder"}, "encoder": {"编码器"},
+		"按钮": {"push button", "button"}, "button": {"按钮"},
+		"指示灯": {"pilot light", "indicator", "lamp", "light", "信号灯"},
+		"风扇":  {"fan", "cooling", "散热"}, "fan": {"风扇"},
+		"空调":  {"air conditioner", "cooling"},
+		"滤波器": {"filter", "emc"}, "filter": {"滤波器"},
+		"电缆": {"cable", "wire", "电线", "线缆"}, "电线": {"wire", "cable", "电缆"}, "cable": {"电缆", "电线"},
+		"连接器": {"connector", "harting", "重载", "插头", "插座"}, "重载": {"heavy duty", "harting", "connector"},
+		"插座": {"socket", "receptacle"}, "插头": {"plug", "connector"},
+		"阀门": {"valve", "电磁阀"}, "电磁阀": {"solenoid", "valve", "阀门"},
+		"开关柜": {"switch cabinet", "cabinet", "enclosure", "电箱", "机柜"},
+		"电箱":  {"cabinet", "enclosure", "开关柜"}, "机柜": {"cabinet", "enclosure", "开关柜"},
+		"铝板":  {"aluminum", "plate", "anodized"},
+		"触摸屏": {"hmi", "touch panel", "display", "pc"}, "hmi": {"触摸屏", "touch panel"},
+		"浪涌": {"surge", "spd", "防雷"}, "防雷": {"surge", "spd", "浪涌"},
+		"温控":  {"thermostat", "temperature"},
+		"蜂鸣器": {"horn", "buzzer", "alarm"},
+		"万可":  {"wago"}, "西门子": {"siemens"}, "施耐德": {"schneider"},
+		"魏德米勒": {"weidmuller"}, "菲尼克斯": {"phoenix"}, "欧姆龙": {"omron"},
+		"伦茨": {"lenze"}, "倍福": {"beckhoff"}, "巴鲁夫": {"balluff"},
+		"易福门": {"ifm"}, "施克": {"sick"}, "费斯托": {"festo"},
+		"芬德": {"finder"}, "威纳尔": {"woehner"}, "威图": {"rittal"},
+		"穆勒": {"moeller", "eaton"},
 	}
 )
 
@@ -132,7 +175,8 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 		syncErrSig: ui.NewSignal(""), syncResultSig: ui.NewSignal[*SyncResult](nil),
 		fileListOpenSig: ui.NewSignal(false), fileListStatusSig: ui.NewSignal(""), fileListSyncingSig: ui.NewSignal(false),
 		fileListRowsSig: ui.NewSignalFunc[[]fileRow](nil, nil), fileListCountSig: ui.NewSignal(0),
-		fileListDirCntSig: ui.NewSignal(0), detailScroll: ui.NewScrollState(),
+		fileListDirCntSig: ui.NewSignal(0), colWidthsSig: ui.NewSignal([7]float32{114, 240, 210, 114, 126, 52, 64}),
+		detailScroll: ui.NewScrollState(),
 	}
 	a.trayStatusSig.Set(a.trayStatusLine())
 	return a
@@ -279,6 +323,172 @@ func expandQueryToken(token string) []string {
 	return variants
 }
 
+type queryToken struct {
+	raw     string
+	norm    string
+	syns    []string
+	isASCII bool
+}
+
+func parseQueryTokens(q string) []queryToken {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(q)))
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]queryToken, len(fields))
+	for i, f := range fields {
+		syns := expandQueryToken(f)
+		out[i] = queryToken{raw: f, norm: normalizeAlnum(f), syns: syns[1:], isASCII: isASCII(f)}
+	}
+	return out
+}
+
+// damerauLevenshtein returns edit distance bounded by maxDist (returns maxDist+1 if exceeded).
+func damerauLevenshtein(a, b string, maxDist int) int {
+	la, lb := len(a), len(b)
+	if la-lb > maxDist || lb-la > maxDist {
+		return maxDist + 1
+	}
+	if la == 0 {
+		return lb
+	}
+	if lb == 0 {
+		return la
+	}
+	var prev2, prev1, cur [36]int
+	if lb >= len(cur) {
+		return maxDist + 1
+	}
+	for j := 0; j <= lb; j++ {
+		prev1[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		cur[0] = i
+		rowMin := i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			v := min(prev1[j]+1, min(cur[j-1]+1, prev1[j-1]+cost))
+			if i > 1 && j > 1 && a[i-1] == b[j-2] && a[i-2] == b[j-1] {
+				v = min(v, prev2[j-2]+1)
+			}
+			cur[j] = v
+			if v < rowMin {
+				rowMin = v
+			}
+		}
+		if rowMin > maxDist {
+			return maxDist + 1
+		}
+		prev2, prev1 = prev1, cur
+	}
+	return prev1[lb]
+}
+
+func isSubsequence(needle, hay string) bool {
+	if len(needle) == 0 || len(needle) > len(hay) {
+		return false
+	}
+	ni := 0
+	for i := 0; i < len(hay) && ni < len(needle); i++ {
+		if hay[i] == needle[ni] {
+			ni++
+		}
+	}
+	return ni == len(needle)
+}
+
+func scorePart(p *Part, tokens []queryToken) int {
+	total := 0
+	for _, tk := range tokens {
+		best := 0
+		r, n := tk.raw, tk.norm
+
+		if p.bhsLower != "" {
+			if p.bhsLower == r || (n != "" && p.bhsNorm == n) {
+				best = max(best, 10000)
+			} else if strings.HasPrefix(p.bhsLower, r) || (n != "" && strings.HasPrefix(p.bhsNorm, n)) {
+				best = max(best, 5000)
+			} else if strings.Contains(p.bhsLower, r) || (len(n) >= 3 && strings.Contains(p.bhsNorm, n)) {
+				best = max(best, 2200)
+			}
+		}
+		if best < 5000 {
+			if p.orderLower == r || (n != "" && p.orderNorm == n) || p.specLower == r || (n != "" && p.specNorm == n) {
+				best = max(best, 4000)
+			} else if strings.HasPrefix(p.orderLower, r) || strings.HasPrefix(p.specLower, r) ||
+				(len(n) >= 3 && (strings.HasPrefix(p.orderNorm, n) || strings.HasPrefix(p.specNorm, n))) {
+				best = max(best, 2500)
+			} else if strings.Contains(p.orderLower, r) || strings.Contains(p.specLower, r) ||
+				(len(n) >= 3 && (strings.Contains(p.orderNorm, n) || strings.Contains(p.specNorm, n))) {
+				best = max(best, 1500)
+			}
+		}
+		if best < 1500 {
+			if p.descCNLower == r || p.descENLower == r {
+				best = max(best, 1400)
+			} else if strings.HasPrefix(p.descCNLower, r) || strings.HasPrefix(p.descENLower, r) {
+				best = max(best, 1100)
+			} else if strings.Contains(p.descCNLower, r) || strings.Contains(p.descENLower, r) {
+				best = max(best, 850)
+			}
+		}
+		if best < 850 && p.mfrLower != "" {
+			if p.mfrLower == r {
+				best = max(best, 800)
+			} else if strings.HasPrefix(p.mfrLower, r) {
+				best = max(best, 650)
+			} else if strings.Contains(p.mfrLower, r) {
+				best = max(best, 500)
+			}
+		}
+		if best == 0 {
+			if strings.Contains(p.searchBlob, r) {
+				best = 350
+			} else if len(n) >= 3 && strings.Contains(p.alnumBlob, n) {
+				best = 320
+			}
+		}
+		if best == 0 {
+			for _, syn := range tk.syns {
+				if strings.Contains(p.searchBlob, syn) {
+					best = 260
+					break
+				}
+			}
+		}
+		if best == 0 && tk.isASCII && len(n) >= 4 {
+			maxDist := 1
+			if len(n) >= 7 {
+				maxDist = 2
+			}
+			for _, w := range p.words {
+				if d := damerauLevenshtein(n, w, maxDist); d <= maxDist {
+					if sc := 180 - d*40; sc > best {
+						best = sc
+					}
+					if d == 1 {
+						break
+					}
+				}
+			}
+			if best == 0 && len(n) >= 5 && (isSubsequence(n, p.specNorm) || isSubsequence(n, p.orderNorm) || isSubsequence(n, p.bhsNorm)) {
+				best = 120
+			}
+		}
+		if best == 0 {
+			return 0
+		}
+		total += best
+	}
+	if p.Status == "active" {
+		total += 20
+	}
+	return total
+}
+
 func (a *app) refreshResults(keepID int64) {
 	if a.loadingSig.Peek() != a.loading {
 		a.loadingSig.Set(a.loading)
@@ -293,34 +503,17 @@ func (a *app) refreshResults(keepID int64) {
 		a.rebuildPartIndex()
 	}
 
-	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(a.query)))
-	var terms [][]string
-	if len(tokens) > 0 {
-		terms = make([][]string, len(tokens))
-		for i, t := range tokens {
-			terms[i] = expandQueryToken(t)
-		}
-	}
-
+	qTokens := parseQueryTokens(a.query)
 	selCat, selFile, sheet := "", "", a.selectedSheet()
 	if b := a.selectedBook(); b != nil {
 		selCat, selFile = b.Category, b.SourceFile
 	}
 	catF, mfrF, stF := strings.ToLower(a.filterCategory), strings.ToLower(strings.TrimSpace(a.filterMfr)), a.filterStatus
 
-	var candIDs []int32
-	useIndex := false
-	if a.partGrams != nil {
-		for _, ts := range terms {
-			if len(ts) == 1 {
-				if ids, ok := trigramCandidates(a.partGrams, ts[0]); ok && (!useIndex || len(ids) < len(candIDs)) {
-					candIDs, useIndex = ids, true
-				}
-			}
+	baseMatch := func(p *Part) bool {
+		if isPureLetterBHS(p.BHSNo) {
+			return false
 		}
-	}
-
-	match := func(p *Part) bool {
 		if !p.prepared {
 			p.prepare()
 		}
@@ -331,11 +524,6 @@ func (a *app) refreshResults(keepID int64) {
 			(mfrF != "" && !strings.Contains(p.mfrLower, mfrF)) {
 			return false
 		}
-		for _, ts := range terms {
-			if !slices.ContainsFunc(ts, func(t string) bool { return strings.Contains(p.searchBlob, t) }) {
-				return false
-			}
-		}
 		if a.filterTypes > 0 {
 			hasPDF := a.pdfScanner.HasMatch(p.BHSNo)
 			if (a.filterTypes == 1 && !hasPDF) || (a.filterTypes == 2 && hasPDF) {
@@ -345,30 +533,68 @@ func (a *app) refreshResults(keepID int64) {
 		return true
 	}
 
+	var candIDs []int32
+	useIndex := false
+	if len(qTokens) > 0 && a.partGrams != nil {
+		for _, tk := range qTokens {
+			if len(tk.syns) == 0 {
+				if ids, ok := trigramCandidates(a.partGrams, tk.raw); ok && (!useIndex || len(ids) < len(candIDs)) {
+					candIDs, useIndex = ids, true
+				}
+			}
+		}
+	}
+
 	filtered := a.resultsBuf[:0]
-	if useIndex {
-		for _, id := range candIDs {
-			if p := a.parts[id]; match(p) {
-				filtered = append(filtered, p)
+	var scores map[int64]int
+	if len(qTokens) > 0 {
+		scores = make(map[int64]int, 64)
+	}
+
+	runScan := func(useIdx bool) {
+		filtered = filtered[:0]
+		if scores != nil {
+			clear(scores)
+		}
+		visit := func(p *Part) {
+			if !baseMatch(p) {
+				return
+			}
+			if len(qTokens) > 0 {
+				sc := scorePart(p, qTokens)
+				if sc == 0 {
+					return
+				}
+				scores[p.ID] = sc
+			}
+			filtered = append(filtered, p)
+		}
+		if useIdx {
+			for _, id := range candIDs {
+				visit(a.parts[id])
+			}
+		} else {
+			for _, p := range a.parts {
+				visit(p)
 			}
 		}
-	} else {
-		for _, p := range a.parts {
-			if match(p) {
-				filtered = append(filtered, p)
-			}
-		}
+	}
+
+	runScan(useIndex)
+	if useIndex && len(filtered) == 0 && len(qTokens) > 0 {
+		runScan(false)
 	}
 	a.resultsBuf = filtered
 
 	if len(filtered) > 1 {
 		mode, desc := sortModeFromLabel(a.sortLabel), a.sortDesc
 		slices.SortFunc(filtered, func(x, y *Part) int {
-			c := compareParts(mode, x, y)
-			if desc {
-				return -c
+			if scores != nil {
+				if sx, sy := scores[x.ID], scores[y.ID]; sx != sy {
+					return sy - sx
+				}
 			}
-			return c
+			return comparePartsOrdered(mode, desc, x, y)
 		})
 	}
 
@@ -388,11 +614,63 @@ func (a *app) refreshResults(keepID int64) {
 	a.filterVerSig.Set(a.filterVerSig.Peek() + 1)
 }
 
+func compareNaturalBHS(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da := a[ia] >= '0' && a[ia] <= '9'
+		db := b[ib] >= '0' && b[ib] <= '9'
+		if da && db {
+			ea, eb := ia, ib
+			for ea < len(a) && a[ea] >= '0' && a[ea] <= '9' {
+				ea++
+			}
+			for eb < len(b) && b[eb] >= '0' && b[eb] <= '9' {
+				eb++
+			}
+			sa, sb := strings.TrimLeft(a[ia:ea], "0"), strings.TrimLeft(b[ib:eb], "0")
+			if len(sa) != len(sb) {
+				if len(sa) < len(sb) {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(sa, sb); c != 0 {
+				return c
+			}
+			ia, ib = ea, eb
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] < b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	return len(a) - len(b)
+}
+
+func comparePartsOrdered(mode SortMode, desc bool, x, y *Part) int {
+	if mode == SortBHS && (x.bhsLower == "") != (y.bhsLower == "") {
+		if x.bhsLower == "" {
+			return 1
+		}
+		return -1
+	}
+	c := compareParts(mode, x, y)
+	if desc {
+		return -c
+	}
+	return c
+}
+
 func compareParts(mode SortMode, x, y *Part) int {
 	var c int
 	switch mode {
 	case SortBHS:
-		c = strings.Compare(x.bhsLower, y.bhsLower)
+		c = compareNaturalBHS(x.bhsLower, y.bhsLower)
 	case SortName:
 		c = strings.Compare(x.nameLower, y.nameLower)
 	case SortManufacturer:
@@ -415,6 +693,57 @@ func compareParts(mode SortMode, x, y *Part) int {
 		return int(x.SourceRow - y.SourceRow)
 	}
 	return strings.Compare(x.BHSNo, y.BHSNo)
+}
+
+func visualTextPx(s string, fontSize float32) float32 {
+	var units float32
+	for _, r := range s {
+		if r >= 0x2E80 {
+			units += 1.0
+		} else {
+			units += 0.56
+		}
+	}
+	return units * fontSize
+}
+
+func percentile90(vals []float32, fallback float32) float32 {
+	if len(vals) == 0 {
+		return fallback
+	}
+	slices.Sort(vals)
+	return vals[int(float32(len(vals)-1)*0.90)]
+}
+
+func computeColumnWidths(availW float32, parts []*Part) [7]float32 {
+	const (
+		padH    float32 = 40
+		gaps    float32 = 72 // 6 gaps * 12px
+		pdfW    float32 = 52
+		statusW float32 = 64
+		minName float32 = 185
+		minSpec float32 = 165
+	)
+	n := min(len(parts), 240)
+	var bhsW, mfrW, sheetW []float32
+	if n > 0 {
+		bhsW, mfrW, sheetW = make([]float32, 0, n), make([]float32, 0, n), make([]float32, 0, n)
+		step := max(len(parts)/n, 1)
+		for i := 0; i < len(parts) && len(bhsW) < n; i += step {
+			p := parts[i]
+			bhsW = append(bhsW, visualTextPx(valueOr(p.BHSNo, "未编号"), 11.5)+16)
+			mfrW = append(mfrW, visualTextPx(valueOr(p.Manufacturer, "—"), 11.5)+16)
+			sheetW = append(sheetW, visualTextPx(p.SourceLabel(), 10.5)+16)
+		}
+	}
+	cBHS := min(max(percentile90(bhsW, 114), 108), 136)
+	cMfr := min(max(percentile90(mfrW, 112), 96), 152)
+	cSheet := min(max(percentile90(sheetW, 122), 104), 168)
+
+	flex := max(availW-(padH+gaps+cBHS+cMfr+cSheet+pdfW+statusW), minName+minSpec)
+	cName := max(flex*0.52, minName)
+	cSpec := max(flex-cName, minSpec)
+	return [7]float32{cBHS, cName, cSpec, cMfr, cSheet, pdfW, statusW}
 }
 
 func (a *app) setSort(label string) {

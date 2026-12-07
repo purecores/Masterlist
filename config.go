@@ -53,7 +53,7 @@ func defaultConfig() Config {
 		DatasheetPaths:  []string{defaultDatasheetA, defaultDatasheetB},
 		MasterlistPaths: []string{defaultMasterlistPath},
 		Theme:           "auto", TrayEnabled: true, CloseToTray: true,
-		SortMode: SortSourceOrder, DetailPinned: true, AutoSyncMinutes: 60, FontScale: 1.0,
+		SortMode: SortBHS, SortDesc: true, DetailPinned: true, AutoSyncMinutes: 60, FontScale: 1.0,
 	}
 }
 
@@ -79,7 +79,6 @@ func loadConfig(exeDir string) Config {
 	if sortModeLabel(loaded.SortMode) != "" && loaded.SortMode != "" {
 		cfg.SortMode = loaded.SortMode
 	}
-	cfg.SortDesc = loaded.SortDesc
 	cfg.CategoryFilter = strings.TrimSpace(loaded.CategoryFilter)
 	cfg.ManufacturerFilter = strings.TrimSpace(loaded.ManufacturerFilter)
 	cfg.DatasheetOnly = loaded.DatasheetOnly
@@ -96,7 +95,7 @@ func loadConfig(exeDir string) Config {
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(data, &raw) == nil {
 		for k, dst := range map[string]*bool{
-			"tray_enabled": &cfg.TrayEnabled, "close_to_tray": &cfg.CloseToTray,
+			"sort_desc": &cfg.SortDesc, "tray_enabled": &cfg.TrayEnabled, "close_to_tray": &cfg.CloseToTray,
 			"read_only_pdf": &cfg.ReadOnlyPDF, "datasheet_only": &cfg.DatasheetOnly,
 			"detail_pinned": &cfg.DetailPinned, "open_excel_password": &cfg.OpenExcelPassword,
 		} {

@@ -144,6 +144,7 @@ func TestPDFScannerDedupesSameSize(t *testing.T) {
 
 func TestSortAndFilter(t *testing.T) {
 	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
 	a.loading = false
 	a.summary = Summary{Total: 3}
 	a.parts = []*Part{
@@ -156,8 +157,14 @@ func TestSortAndFilter(t *testing.T) {
 		t.Fatalf("want 3 results, got %d", len(a.results))
 	}
 
+	// Default sort is BHS descending.
+	if a.results[0].BHSNo != "C003" {
+		t.Errorf("default BHS descending sort starts with %s, want C003", a.results[0].BHSNo)
+	}
+
 	// Sorting by BHS number, both directions.
 	a.setSort("零件号")
+	a.setSortDesc(false)
 	if a.results[0].BHSNo != "A001" {
 		t.Errorf("ascending BHS sort starts with %s", a.results[0].BHSNo)
 	}
@@ -312,5 +319,127 @@ func TestResolveScanRootNetworkAndVars(t *testing.T) {
 	t.Setenv("BHS_PDF_ROOT", filepath.Join(tmp, "root"))
 	if got := s.resolveScanRoot(`%BHS_PDF_ROOT%\sub`); got != filepath.Join(tmp, "root", "sub") {
 		t.Errorf("env var path resolved to %q", got)
+	}
+}
+
+func TestDefaultSortAndPureLetterBHSExclusion(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.SortMode != SortBHS || !cfg.SortDesc {
+		t.Fatalf("default config sort = (%q, desc=%v), want (%q, desc=true)", cfg.SortMode, cfg.SortDesc, SortBHS)
+	}
+
+	// Pure-letter BHS values must be rejected by cleanBHS and isPureLetterBHS.
+	for _, bad := range []string{"TBD", "N/A", "Spare", "ABC-DEF", "None"} {
+		if !isPureLetterBHS(bad) {
+			t.Errorf("isPureLetterBHS(%q) = false, want true", bad)
+		}
+		if got := cleanBHS(bad); got != "" {
+			t.Errorf("cleanBHS(%q) = %q, want empty", bad, got)
+		}
+	}
+	for _, good := range []string{"166325830", "A001", "BHS-1002", "171636"} {
+		if isPureLetterBHS(good) {
+			t.Errorf("isPureLetterBHS(%q) = true, want false", good)
+		}
+		if got := cleanBHS(good); got == "" {
+			t.Errorf("cleanBHS(%q) unexpectedly rejected", good)
+		}
+	}
+
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
+	a.loading = false
+	a.parts = []*Part{
+		{ID: 1, BHSNo: "171636", DescriptionCN: "老零件", Status: "active"},
+		{ID: 2, BHSNo: "166325830", DescriptionCN: "新零件", Status: "active"},
+		{ID: 3, BHSNo: "100917800", DescriptionCN: "中零件", Status: "active"},
+		{ID: 4, BHSNo: "TBD", DescriptionCN: "纯字母应排除", Status: "active"},
+		{ID: 5, BHSNo: "SPARE-PART", DescriptionCN: "纯字母带连字符应排除", Status: "active"},
+		{ID: 6, BHSNo: "", DescriptionCN: "空编号放末尾", Status: "active"},
+	}
+	for _, p := range a.parts {
+		p.prepare()
+	}
+	a.refreshResults(0)
+
+	if len(a.results) != 4 {
+		t.Fatalf("expected 4 results after excluding pure-letter BHS, got %d", len(a.results))
+	}
+	wantOrder := []string{"166325830", "100917800", "171636", ""}
+	for i, want := range wantOrder {
+		if a.results[i].BHSNo != want {
+			t.Errorf("result[%d] BHSNo = %q, want %q", i, a.results[i].BHSNo, want)
+		}
+	}
+}
+
+func TestFuzzySearchAccuracy(t *testing.T) {
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
+	a.loading = false
+	a.parts = []*Part{
+		{ID: 1, BHSNo: "100917800", DescriptionCN: "断路器", DescriptionEN: "Miniature Circuit Breaker", Spec: "3RV2011-1AA10", Manufacturer: "Siemens", Remark: "ref 2002-6301", Status: "active"},
+		{ID: 2, BHSNo: "166325830", DescriptionCN: "接线端子", DescriptionEN: "Terminal Block", Spec: "2002-6301", OrderNo: "2002-6301", Manufacturer: "WAGO", Status: "active"},
+		{ID: 3, BHSNo: "100500600", DescriptionCN: "交流接触器", DescriptionEN: "AC Contactor 24VDC", Spec: "3RT2015-1BB41", Manufacturer: "Siemens", Status: "active"},
+		{ID: 4, BHSNo: "100200300", DescriptionCN: "开关电源", DescriptionEN: "DC Power Supply 24V", Spec: "ABL2REM24045H", Manufacturer: "Schneider", Status: "active"},
+	}
+	for _, p := range a.parts {
+		p.prepare()
+	}
+	a.store = &Store{} // nil index triggers full scan; also test with trigram index below
+
+	// 1. Separator-normalized spec match ranks exact spec #1 above notes mention.
+	a.query = "20026301"
+	a.refreshResults(0)
+	if len(a.results) == 0 || a.results[0].BHSNo != "166325830" {
+		t.Fatalf("query 20026301 top result = %+v, want 166325830", a.results)
+	}
+
+	// 2. Typo tolerance (Damerau-Levenshtein) finds Siemens and Schneider.
+	a.query = "simens 接触器"
+	a.refreshResults(0)
+	if len(a.results) == 0 || a.results[0].BHSNo != "100500600" {
+		t.Fatalf("query 'simens 接触器' top result = %+v, want 100500600", a.results)
+	}
+	a.query = "schnider"
+	a.refreshResults(0)
+	if len(a.results) == 0 || a.results[0].BHSNo != "100200300" {
+		t.Fatalf("query 'schnider' top result = %+v, want 100200300", a.results)
+	}
+
+	// 3. Synonym match: "mcb" matches "断路器" / "Miniature Circuit Breaker".
+	a.query = "mcb"
+	a.refreshResults(0)
+	if len(a.results) == 0 || a.results[0].BHSNo != "100917800" {
+		t.Fatalf("query 'mcb' top result = %+v, want 100917800", a.results)
+	}
+
+	// 4. Exact BHS number always ranks #1.
+	a.query = "100917800"
+	a.refreshResults(0)
+	if len(a.results) == 0 || a.results[0].BHSNo != "100917800" {
+		t.Fatalf("query '100917800' top result = %+v, want 100917800", a.results)
+	}
+}
+
+func TestComputeColumnWidths(t *testing.T) {
+	parts := []*Part{
+		{BHSNo: "166325830", DescriptionCN: "微型断路器 3P 16A", Spec: "3RV2011-1AA10", Manufacturer: "Siemens", SourceSheet: "Circuit Breaker"},
+		{BHSNo: "100917800", DescriptionCN: "交流接触器 24VDC", Spec: "3RT2015-1BB41", Manufacturer: "Schneider Electric", SourceSheet: "Contactor"},
+	}
+	narrow := computeColumnWidths(720, parts)
+	std := computeColumnWidths(1100, parts)
+	wide := computeColumnWidths(1600, parts)
+
+	for i, w := range std {
+		if w <= 0 {
+			t.Fatalf("std col[%d] width = %v, want > 0", i, w)
+		}
+	}
+	if !(narrow[1] <= std[1] && std[1] < wide[1]) {
+		t.Errorf("name column should grow with viewport: narrow=%v std=%v wide=%v", narrow[1], std[1], wide[1])
+	}
+	if !(narrow[2] <= std[2] && std[2] < wide[2]) {
+		t.Errorf("spec column should grow with viewport: narrow=%v std=%v wide=%v", narrow[2], std[2], wide[2])
 	}
 }

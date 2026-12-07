@@ -123,6 +123,21 @@ func splitDescription(raw string) (string, string) {
 	return strings.Join(cn, " "), strings.Join(en, " ")
 }
 
+// isPureLetterBHS reports whether a BHS part number contains letters but no
+// digits at all (e.g. "TBD", "N/A", "Spare", "Option").
+func isPureLetterBHS(s string) bool {
+	hasLetter := false
+	for _, r := range s {
+		if unicode.IsDigit(r) {
+			return false
+		}
+		if unicode.IsLetter(r) {
+			hasLetter = true
+		}
+	}
+	return hasLetter
+}
+
 func cleanBHS(val string) string {
 	val = strings.ReplaceAll(cleanCellText(val), " ", "")
 	if scientificRe.MatchString(val) {
@@ -130,6 +145,9 @@ func cleanBHS(val string) string {
 		if _, err := fmt.Sscanf(val, "%g", &f); err == nil && f < 1e15 {
 			val = fmt.Sprintf("%.0f", f)
 		}
+	}
+	if isPureLetterBHS(val) {
+		return ""
 	}
 	for _, r := range val {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {

@@ -24,7 +24,7 @@ var (
 	stSecLabel  = s.Of(s.FontSize(11.5), s.FontWeight(600), s.TextColor(cTextMuted), s.SingleLine(true))
 	stMeta      = s.Of(s.FontSize(10), s.TextColor(cTextFaint), s.SingleLine(true))
 	stColHdr    = s.Of(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextFaint), s.SingleLine(true))
-	stRowBase   = s.Of(s.Height(38), s.Padding(0, 20), s.Gap(8), s.Align(s.Center))
+	stRowBase   = s.Of(s.Height(40), s.Padding(0, 20), s.Gap(12), s.Align(s.Center))
 	stDiv       = s.Rule{Width: 1, Color: cBorderSubtle}
 	stTitle     = s.Of(s.FontSize(17), s.FontWeight(600), s.TextColor(cText))
 	stSub       = s.Of(s.FontSize(11.5), s.TextColor(cTextMuted))
@@ -36,10 +36,9 @@ var (
 var resultColumns = []struct {
 	label string
 	mode  SortMode
-	width float32
 }{
-	{"零件号", SortBHS, 98}, {"元件名称", SortName, 0}, {"型号 / 规格", SortSpec, 122},
-	{"品牌 / 供应商", SortManufacturer, 82}, {"工作表", SortSourceOrder, 92}, {"手册", "", 48}, {"状态", "", 56},
+	{"零件号", SortBHS}, {"元件名称", SortName}, {"型号 / 规格", SortSpec},
+	{"品牌 / 供应商", SortManufacturer}, {"工作表", SortSourceOrder}, {"手册", ""}, {"状态", ""},
 }
 
 func hrow(fn func(), st ...s.Attr) ui.Element { return ui.Row().Style(st...).Children(fn) }
@@ -106,6 +105,15 @@ func (a *app) view() {
 		}
 	})
 	ui.Effect(func() { c.SetZoom(float32(clampFontScale(a.fontScaleSig.Get()))) })
+	ui.Watch(func() [7]float32 {
+		avail := c.Size().Get().Width - 228
+		if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() > 0) {
+			avail -= 336
+		}
+		return computeColumnWidths(avail, a.resultsSig.Get())
+	}, func(w, _ [7]float32) {
+		a.colWidthsSig.Set(w)
+	})
 	ui.Shortcut(ui.Cmd, ui.KeyF, func() {
 		if a.searchEl.Valid() {
 			a.searchEl.Focus()
@@ -375,7 +383,7 @@ func (a *app) sortMenuBtn() {
 			return a.sortLabelSig.Get() + " ↓"
 		}
 		return a.sortLabelSig.Get() + " ↑"
-	}, func() bool { return sortModeFromLabel(a.sortLabelSig.Get()) != SortSourceOrder }, func(m *ui.Menu) {
+	}, func() bool { return sortModeFromLabel(a.sortLabelSig.Get()) != SortBHS || !a.sortDescSig.Get() }, func(m *ui.Menu) {
 		for _, opt := range sortModeOptions() {
 			o := opt
 			m.Item(o).Checked(a.sortLabel == o).OnClick(func() { a.setSort(o) })
@@ -468,6 +476,10 @@ func (a *app) scopeStrip() {
 	})
 }
 
+func (a *app) colWidth(idx int) func() s.Length {
+	return func() s.Length { return s.Px(a.colWidthsSig.Get()[idx]) }
+}
+
 func (a *app) catalogBody() {
 	vcol(func() {
 		ui.Show(func() bool { return len(a.resultsSig.Get()) == 0 }, func() {
@@ -475,7 +487,10 @@ func (a *app) catalogBody() {
 		}, func() {
 			head := a.tableHeader()
 			a.resultListEl = ui.List(a.resultsSig, func(p *Part) int64 { return p.ID }, a.resultRow).
-				Select(a.selectedIDSig).RowHeight(38).RowWidth(706).
+				Select(a.selectedIDSig).RowHeight(40).RowWidth(func() float64 {
+				w := a.colWidthsSig.Get()
+				return float64(112 + w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6])
+			}).
 				RowLabel(func(p *Part) string { return p.BHSNo + " " + p.Name() }).
 				OnActivate(func(_ *Part) { a.openEdit() }).ScrollWith(head).Label("器件列表").Style(s.Grow(1))
 			ui.Effect(func() {
@@ -489,20 +504,15 @@ func (a *app) catalogBody() {
 
 func (a *app) tableHeader() ui.Element {
 	return hrow(func() {
-		for _, col := range resultColumns {
-			col := col
+		for i, col := range resultColumns {
+			idx, col := i, col
+			wFn := a.colWidth(idx)
 			if col.mode == "" {
-				ui.Text(col.label).Style(stColHdr, s.Width(col.width), s.TextAlign(s.Center))
+				ui.Text(col.label).Style(stColHdr, s.Width(wFn), s.NoShrink(true), s.TextAlign(s.Center))
 				continue
 			}
 			active := func() bool { return sortModeFromLabel(a.sortLabelSig.Get()) == col.mode }
-			box := ui.Row().Style(s.Height(26), s.Align(s.Center), s.NoShrink(true))
-			if col.width == 0 {
-				box.Style(s.Grow(1), s.MinWidth(130))
-			} else {
-				box.Style(s.Width(col.width))
-			}
-			box.Children(func() {
+			ui.Row().Style(s.Height(26), s.Width(wFn), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 				ui.ButtonBase().Label("按 "+col.label+" 排序").OnClick(func() {
 					if a.sortLabel == col.label {
 						a.setSortDesc(!a.sortDesc)
@@ -530,7 +540,7 @@ func (a *app) tableHeader() ui.Element {
 				})
 			})
 		}
-	}, s.Height(32), s.Padding(0, 20), s.Gap(8), s.Align(s.Center), s.Overflow(s.Clip), s.BorderWidth(1, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cMainBg))
+	}, s.Height(34), s.Padding(0, 20), s.Gap(12), s.Align(s.Center), s.Overflow(s.Clip), s.BorderWidth(1, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cMainBg))
 }
 
 func (a *app) resultRow(p *Part, row ui.ListRow) {
@@ -556,13 +566,11 @@ func (a *app) resultRow(p *Part, row ui.ListRow) {
 		if p.Discontinued {
 			nameCol = cTextMuted
 		}
-		ui.Text(valueOr(p.BHSNo, "未编号")).Style(s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(600), s.TextColor(bhsCol), s.Width(98), s.SingleLine(true))
-		hrow(func() {
-			ui.Text(p.Name()).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(nameCol), s.Shrink(1), s.SingleLine(true))
-		}, s.Grow(1), s.MinWidth(120), s.Gap(8), s.Align(s.Center), s.Overflow(s.Clip))
-		ui.Text(valueOr(p.Spec, "—")).Style(stSub, s.Width(122), s.SingleLine(true))
-		ui.Text(valueOr(p.Manufacturer, "—")).Style(stSub, s.Width(82), s.SingleLine(true))
-		ui.Text(p.SourceLabel()).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(92), s.SingleLine(true))
+		ui.Text(valueOr(p.BHSNo, "未编号")).Style(s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(600), s.TextColor(bhsCol), s.Width(a.colWidth(0)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		ui.Text(p.Name()).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(nameCol), s.Width(a.colWidth(1)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		ui.Text(valueOr(p.Spec, "—")).Style(stSub, s.Width(a.colWidth(2)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		ui.Text(valueOr(p.Manufacturer, "—")).Style(stSub, s.Width(a.colWidth(3)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		ui.Text(p.SourceLabel()).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(a.colWidth(4)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
 		hrow(func() {
 			ui.Dynamic(func() {
 				_ = a.pdfVerSig.Get()
@@ -585,8 +593,8 @@ func (a *app) resultRow(p *Part, row ui.ListRow) {
 					ui.Textf("%d", len(pdfs)).Style(s.FontSize(10.5), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(cAccent))
 				})
 			})
-		}, s.Width(48), stCenter)
-		hrow(func() { statusDot(p.Status) }, s.Width(56), s.Justify(s.Center))
+		}, s.Width(a.colWidth(5)), s.NoShrink(true), stCenter)
+		hrow(func() { statusDot(p.Status) }, s.Width(a.colWidth(6)), s.NoShrink(true), s.Justify(s.Center))
 	})
 }
 

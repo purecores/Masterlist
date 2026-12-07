@@ -53,8 +53,47 @@ type Part struct {
 	UpdatedAt     string
 	Duplicate     int
 
-	bhsLower, nameLower, mfrLower, specLower, catLower, catNameLower, searchBlob string
-	prepared                                                                     bool
+	bhsLower, nameLower, descCNLower, descENLower, mfrLower, specLower, orderLower string
+	catLower, catNameLower, searchBlob                                             string
+	bhsNorm, orderNorm, specNorm, alnumBlob                                        string
+	words                                                                          []string
+	prepared                                                                       bool
+}
+
+func normalizeAlnum(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r >= 0x80 {
+			if r != ' ' && r != '\t' && r != '\n' && r != '\r' && r != '-' && r != '_' && r != '/' && r != '.' && r != ',' {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
+}
+
+func extractASCIIWords(s string) []string {
+	var out []string
+	start := -1
+	for i := range len(s) {
+		c := s[i]
+		alnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if alnum {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			if i-start >= 3 {
+				out = append(out, s[start:i])
+			}
+			start = -1
+		}
+	}
+	if start >= 0 && len(s)-start >= 3 {
+		out = append(out, s[start:])
+	}
+	return out
 }
 
 func (p *Part) prepare() {
@@ -63,8 +102,11 @@ func (p *Part) prepare() {
 	}
 	p.bhsLower = strings.ToLower(p.BHSNo)
 	p.nameLower = strings.ToLower(p.Name())
+	p.descCNLower = strings.ToLower(p.DescriptionCN)
+	p.descENLower = strings.ToLower(p.DescriptionEN)
 	p.mfrLower = strings.ToLower(p.Manufacturer)
 	p.specLower = strings.ToLower(p.Spec)
+	p.orderLower = strings.ToLower(p.OrderNo)
 	p.catLower = strings.ToLower(p.Category)
 	p.catNameLower = strings.ToLower(categoryName(p.Category))
 	if p.SearchText != "" {
@@ -72,6 +114,11 @@ func (p *Part) prepare() {
 	} else {
 		p.searchBlob = partSearchText(p)
 	}
+	p.bhsNorm = normalizeAlnum(p.bhsLower)
+	p.orderNorm = normalizeAlnum(p.orderLower)
+	p.specNorm = normalizeAlnum(p.specLower)
+	p.alnumBlob = normalizeAlnum(p.searchBlob)
+	p.words = extractASCIIWords(p.searchBlob)
 	p.prepared = true
 }
 

@@ -1,17 +1,22 @@
 package main
 
 import (
-	_ "embed"
+	"bytes"
+	"embed"
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	"image/png"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/image/draw"
 )
 
 //go:embed data/masterlist.db
@@ -19,6 +24,52 @@ var seedDatabase []byte
 
 //go:embed assets/mygo-sqlite3.dll
 var embeddedSQLiteDLL []byte
+
+//go:embed icons/*.svg
+var iconFiles embed.FS
+
+//go:embed resources/icon.png
+var appIconBytes []byte
+
+var (
+	iconMu        sync.RWMutex
+	icons         = map[string]*ui.SVG{}
+	appIconBitmap *ui.Bitmap
+	trayIconBytes []byte
+)
+
+func init() {
+	if len(appIconBytes) == 0 {
+		return
+	}
+	appIconBitmap, _ = ui.DecodeBitmap(appIconBytes)
+	if img, err := png.Decode(bytes.NewReader(appIconBytes)); err == nil {
+		dst := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+		draw.CatmullRom.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
+		var buf bytes.Buffer
+		if png.Encode(&buf, dst) == nil {
+			trayIconBytes = buf.Bytes()
+		}
+	}
+}
+
+func icon(name string) *ui.SVG {
+	iconMu.RLock()
+	svg, ok := icons[name]
+	iconMu.RUnlock()
+	if ok {
+		return svg
+	}
+	data, err := iconFiles.ReadFile("icons/" + name + ".svg")
+	if err != nil {
+		return nil
+	}
+	svg = ui.MustParseSVG(data)
+	iconMu.Lock()
+	icons[name] = svg
+	iconMu.Unlock()
+	return svg
+}
 
 func main() {
 	dbFlag := flag.String("db", "", "existing SQLite database to open")
@@ -29,30 +80,13 @@ func main() {
 	syncFlag := flag.Bool("sync", false, "open sync modal on launch")
 	flag.Parse()
 
-	exe, err := os.Executable()
-	var exeDir string
-	if err == nil {
-		exeDir = filepath.Dir(exe)
-	} else {
-		exeDir = "."
-	}
-	if abs, err := filepath.Abs(exeDir); err == nil {
-		exeDir = abs
-	}
-
-	// Strictly confine all MyGo user data to Portable directory
-	// Ensures zero registry writing, zero %APPDATA% pollution, standard User permission compatible.
+	exeDir := executableDir()
 	mygo.App.SetPath(mygo.PathUserData, exeDir)
-
-	// Ensure mygo-sqlite3.dll exists locally so SQLite never tries to download it from GitHub.
-	// This completely eliminates the 1-minute timeout and database connection failures on work computers.
 	dllPath := filepath.Join(exeDir, "mygo-sqlite3.dll")
-	if fi, err := os.Stat(dllPath); errors.Is(err, os.ErrNotExist) || (err == nil && fi.Size() == 0) {
-		if len(embeddedSQLiteDLL) > 0 {
-			_ = os.WriteFile(dllPath, embeddedSQLiteDLL, 0o666)
-		}
+	if fi, err := os.Stat(dllPath); (errors.Is(err, os.ErrNotExist) || (err == nil && fi.Size() == 0)) && len(embeddedSQLiteDLL) > 0 {
+		_ = os.WriteFile(dllPath, embeddedSQLiteDLL, 0o666)
 	}
-	if fi, err := os.Stat(dllPath); err == nil && fi.Size() > 0 {
+	if fileExists(dllPath) {
 		_ = os.Setenv("MYGO_SQLITE_LIBRARY", dllPath)
 	}
 
@@ -62,56 +96,41 @@ func main() {
 	}
 	if *catFlag >= 0 {
 		a.workbookSel = *catFlag
+		a.workbookSelSig.Set(*catFlag)
 	}
 	if *syncFlag {
 		a.syncModalOpen = true
-		a.syncDryRun = true
+		a.syncOpenSig.Set(true)
+		a.syncDryRunSig.Set(true)
 	}
+
 	mygo.App.WhenReady(func() {
 		dbPath, err := resolveDatabase(*dbFlag, exeDir)
 		if err != nil {
 			a.loading = false
-			a.loadErr = err.Error()
+			a.loadingSig.Set(false)
+			a.loadErrSig.Set(err.Error())
 		}
 		a.dbPath = dbPath
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           "电气柜器件库",
-			Width:           1360,
-			Height:          860,
-			MinWidth:        1060,
-			MinHeight:       640,
-			StateKey:        "masterlist-native-window-v4",
-			TitleBarStyle:   mygo.TitleBarHidden,
-			TitleBarHeight:  42,
-			AutoHideMenuBar: true,
-			Content:         ui.View(a.view),
+			Title: "电气柜器件库", Width: 1360, Height: 860, MinWidth: 1060, MinHeight: 640,
+			StateKey: "masterlist-native-window-v4", TitleBarStyle: mygo.TitleBarHidden,
+			TitleBarHeight: 42, AutoHideMenuBar: true, Content: ui.View(a.view),
 		})
-		a.win = win
-		a.appReady = true
-		// Follow the desktop's light/dark appearance, and react when it
-		// changes while the app is open.
+		a.win, a.appReady = win, true
 		mygo.Theme.SetSource(mygo.ThemeSystem)
 		a.applyTheme()
-		mygo.Theme.OnUpdated(func() {
-			a.applyTheme()
-			win.Invalidate()
-		})
+		mygo.Theme.OnUpdated(func() { win.Update(a.applyTheme) })
 		if len(appIconBytes) > 0 {
 			_ = win.SetIcon(appIconBytes)
 		}
 		win.OnClose(a.handleClose)
 		if runtime.GOOS == "darwin" {
-			mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-				{Role: mygo.RoleAppMenu},
-				{Role: mygo.RoleEditMenu},
-				{Role: mygo.RoleWindowMenu},
-			}))
+			mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{{Role: mygo.RoleAppMenu}, {Role: mygo.RoleEditMenu}, {Role: mygo.RoleWindowMenu}}))
 		}
-		// The tray icon lives as long as the app: closing the window hides
-		// it there when the setting asks for that.
 		a.setupTray()
 		a.startAutoSync()
-		if a.loadErr == "" {
+		if a.loadErrSig.Peek() == "" {
 			go a.loadData(win)
 		}
 		mygo.App.OnQuit(func() {
@@ -128,6 +147,17 @@ func main() {
 	}
 }
 
+func executableDir() string {
+	dir := "."
+	if exe, err := os.Executable(); err == nil {
+		dir = filepath.Dir(exe)
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
+
 func resolveDatabase(explicit, exeDir string) (string, error) {
 	if explicit != "" {
 		path, err := filepath.Abs(explicit)
@@ -139,30 +169,18 @@ func resolveDatabase(explicit, exeDir string) (string, error) {
 		}
 		return path, nil
 	}
-
-	// 1. Check <exeDir>/data/masterlist.db
-	target1 := filepath.Join(exeDir, "data", "masterlist.db")
-	if fi, err := os.Stat(target1); err == nil && !fi.IsDir() {
-		return target1, nil
-	}
-
-	// 2. Check ./data/masterlist.db (working directory)
-	target2 := filepath.Join("data", "masterlist.db")
-	if fi, err := os.Stat(target2); err == nil && !fi.IsDir() {
-		abs, err := filepath.Abs(target2)
-		if err == nil {
-			return abs, nil
+	for _, c := range []string{
+		filepath.Join(exeDir, "data", "masterlist.db"),
+		filepath.Join("data", "masterlist.db"),
+		filepath.Join(exeDir, "masterlist.db"),
+	} {
+		if fileExists(c) {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs, nil
+			}
+			return c, nil
 		}
-		return target2, nil
 	}
-
-	// 3. Check <exeDir>/masterlist.db
-	target3 := filepath.Join(exeDir, "masterlist.db")
-	if fi, err := os.Stat(target3); err == nil && !fi.IsDir() {
-		return target3, nil
-	}
-
-	// 4. Default to <exeDir>/data/masterlist.db, create data dir and extract embedded seed
 	dataDir := filepath.Join(exeDir, "data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return "", fmt.Errorf("创建数据目录失败 (%s): %w", dataDir, err)

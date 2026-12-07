@@ -41,7 +41,7 @@
 
 ## 快速运行
 
-Release 中下载 `Masterlist-0.5.0-windows-amd64.zip`，解压后双击 `Masterlist.exe`（或运行 `start.cmd`）。Release 包包含空数据库与 SQLite 运行库，首次运行从原表导入数据。
+Release 中下载 `Masterlist-0.7.0-windows-amd64.zip`，解压后双击 `Masterlist.exe`（或运行 `start.cmd`）。Release 包包含空数据库与 SQLite 运行库，首次运行从原表导入数据。
 
 命令行参数：
 
@@ -90,4 +90,4 @@ Portable/
 
 ## 技术栈
 
-MyGo `v0.7.3`、Direct3D 11、purego、SQLite、excelize、xlsReader、go-ole、Go embed。
+MyGo `v1.0.0-beta.4`（Retained Signal-Based UI）、Direct3D 11、purego、SQLite (WAL)、excelize、xlsReader、go-ole、Go embed。

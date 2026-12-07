@@ -2,14 +2,27 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/sqlite"
+	"github.com/go-ole/go-ole"
+	"github.com/go-ole/go-ole/oleutil"
+	xls "github.com/shakinm/xlsReader/xls"
+	"github.com/xuri/excelize/v2"
 )
 
 type SyncResult struct {
@@ -28,249 +41,62 @@ type SyncResult struct {
 	DryRun            bool     `json:"dry_run"`
 }
 
-var headerCleanRe = regexp.MustCompile(`[\s_\-]+`)
-var multiSpaceRe = regexp.MustCompile(`\s+`)
-var scientificRe = regexp.MustCompile(`^\d+(\.\d+)?[eE]+[+-]?\d+$`)
+var (
+	oldWordRe    = regexp.MustCompile(`(?i)\bold\b`)
+	scientificRe = regexp.MustCompile(`^\d+(\.\d+)?[eE]+[+-]?\d+$`)
+)
 
-// Old versions of a sheet are marked with the word "Old", but not by a
-// substring: a Fuse Holder sheet is not historical.
-var oldWordRe = regexp.MustCompile(`(?i)\bold\b`)
-
-// cleanCellText applies the import specification's whitespace rules: line
-// breaks and zero-width characters go, and runs of spaces become one space.
 func cleanCellText(s string) string {
-	s = strings.ReplaceAll(s, "\r", "")
-	s = strings.ReplaceAll(s, "\u200b", "")
-	// Full-width digits, letters and punctuation become their ASCII forms,
-	// as the import specification requires: the production library stores
-	// them this way, so old and new values compare equal.
-	s = strings.Map(widthFold, s)
-	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
-}
-
-func widthFold(r rune) rune {
-	switch {
-	case r >= 0xFF01 && r <= 0xFF5E:
-		return r - 0xFEE0
-	case r == 0x3000 || r == 0x00A0:
-		return ' '
-	default:
-		return r
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := true
+	for _, r := range s {
+		if r == '\r' || r == '\u200b' {
+			continue
+		}
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		} else if r == 0x3000 || r == 0x00A0 {
+			r = ' '
+		}
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		b.WriteRune(r)
 	}
+	return strings.TrimSuffix(b.String(), " ")
 }
 
 func normalizeHeaderName(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	return headerCleanRe.ReplaceAllString(s, "")
-}
-
-// canonicalCategory keeps the names the files use, normalising the
-// ampersands to the spaced form the library already stores ("Cable&Wire"
-// becomes "Cable & Wire").
-func canonicalCategory(raw string) string {
-	raw = cleanCellText(raw)
-	if strings.Contains(raw, "&") && !strings.Contains(raw, " & ") {
-		fields := strings.Split(raw, "&")
-		for i := range fields {
-			fields[i] = strings.TrimSpace(fields[i])
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if !unicode.IsSpace(r) && r != '_' && r != '-' {
+			b.WriteRune(r)
 		}
-		raw = strings.Join(fields, " & ")
 	}
-	return cleanCellText(raw)
+	return b.String()
 }
 
 func categoryFromFilename(filename string) string {
-	base := filepath.Base(filename)
-	base = strings.TrimSuffix(base, filepath.Ext(base))
-	const prefix = "master e-list_"
-	if len(base) >= len(prefix) && strings.EqualFold(base[:len(prefix)], prefix) {
-		base = base[len(prefix):]
+	base := strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename))
+	if len(base) >= 14 && strings.EqualFold(base[:14], "master e-list_") {
+		base = base[14:]
 	}
-	return canonicalCategory(base)
-}
-
-type colMapping struct {
-	bhsNo       int
-	descCN      int
-	descEN      int
-	descCombo   int
-	spec        int
-	mfr         int
-	orderNo     int
-	unit        int
-	dispo       int
-	cert        int
-	machine     int
-	remark      int
-	importFlag  int
-	price       int
-	spareLevel  int
-	activeFlag  int
-	alternateNo int
-	relatedPart int
-	// alt maps a second occurrence of a column: the relay kit list and the
-	// inactive-parts cross-reference carry two number/name pairs in one
-	// row, and both are real parts.
-	alt *colMapping
-}
-
-func emptyMapping() colMapping {
-	return colMapping{
-		bhsNo: -1, descCN: -1, descEN: -1, descCombo: -1,
-		spec: -1, mfr: -1, orderNo: -1, unit: -1,
-		dispo: -1, cert: -1, machine: -1, remark: -1,
-		importFlag: -1, price: -1, spareLevel: -1, activeFlag: -1,
-		alternateNo: -1, relatedPart: -1,
-	}
-}
-
-func mappingField(m *colMapping, field string) *int {
-	switch field {
-	case "bhs":
-		return &m.bhsNo
-	case "descCN":
-		return &m.descCN
-	case "descEN":
-		return &m.descEN
-	case "descCombo":
-		return &m.descCombo
-	case "spec":
-		return &m.spec
-	case "mfr":
-		return &m.mfr
-	case "orderNo":
-		return &m.orderNo
-	case "unit":
-		return &m.unit
-	case "dispo":
-		return &m.dispo
-	case "cert":
-		return &m.cert
-	case "machine":
-		return &m.machine
-	case "remark":
-		return &m.remark
-	case "importFlag":
-		return &m.importFlag
-	case "price":
-		return &m.price
-	case "spareLevel":
-		return &m.spareLevel
-	case "activeFlag":
-		return &m.activeFlag
-	case "alternateNo":
-		return &m.alternateNo
-	case "relatedPart":
-		return &m.relatedPart
-	}
-	return nil
-}
-
-// assign puts a column into its first free slot of the group, or the
-// alternate group when the primary one already has it.
-func (m *colMapping) assign(field string, c int) {
-	first := mappingField(m, field)
-	if first == nil {
-		return
-	}
-	if *first == -1 {
-		*first = c
-		return
-	}
-	if m.alt == nil {
-		alt := emptyMapping()
-		m.alt = &alt
-	}
-	second := mappingField(m.alt, field)
-	if *second == -1 {
-		*second = c
-	}
-}
-
-func detectHeaders(rows [][]string) (int, colMapping) {
-	mapping := emptyMapping()
-
-	// Header rows often sit below a title banner or a summary line, so the
-	// first ten rows are inspected, as the import specification requires.
-	maxScan := min(10, len(rows))
-	for r := 0; r < maxScan; r++ {
-		hasBHS := false
-		cur := mapping
-		for c, cell := range rows[r] {
-			h := normalizeHeaderName(cell)
-			if h == "" {
-				continue
-			}
-			field := ""
-			switch {
-			case (strings.Contains(h, "bhs") && (strings.Contains(h, "part") || strings.Contains(h, "零件"))) ||
-				h == "bhsno" || h == "materialnumber" || h == "bhs零件号" || h == "零件号" || h == "bhs编号":
-				field = "bhs"
-				hasBHS = true
-			case strings.Contains(h, "descriptioncn") || strings.Contains(h, "中文") || h == "零件名称中文":
-				field = "descCN"
-			case strings.Contains(h, "descriptionen") || strings.Contains(h, "英文") || h == "零件名称英文":
-				field = "descEN"
-			case strings.Contains(h, "description") || strings.Contains(h, "零件名称") || h == "名称" || h == "品名":
-				field = "descCombo"
-			case strings.Contains(h, "specification") || strings.Contains(h, "型号") || strings.Contains(h, "规格") || h == "type":
-				field = "spec"
-			case strings.Contains(h, "manufacture") || strings.Contains(h, "品牌") || strings.Contains(h, "供应商") ||
-				strings.Contains(h, "厂商") || strings.Contains(h, "制作商") || strings.Contains(h, "制造商") || strings.Contains(h, "生产商"):
-				field = "mfr"
-			case strings.Contains(h, "idno") || strings.Contains(h, "订货号") || strings.Contains(h, "orderno"):
-				field = "orderNo"
-			case strings.Contains(h, "unit") || strings.Contains(h, "单位"):
-				field = "unit"
-			case strings.Contains(h, "dispo") || strings.Contains(h, "属性"):
-				field = "dispo"
-			case strings.Contains(h, "cert") || strings.Contains(h, "认证"):
-				field = "cert"
-			case strings.Contains(h, "machine") || strings.Contains(h, "机型") || strings.Contains(h, "功能"):
-				field = "machine"
-			case strings.Contains(h, "remark") || strings.Contains(h, "备注"):
-				field = "remark"
-			case strings.Contains(h, "import") || strings.Contains(h, "whr") || strings.Contains(h, "进口"):
-				field = "importFlag"
-			case strings.Contains(h, "price") || strings.Contains(h, "价格") || strings.Contains(h, "单价"):
-				field = "price"
-			case strings.Contains(h, "spare") || strings.Contains(h, "备件"):
-				field = "spareLevel"
-			case strings.Contains(h, "激活") || strings.Contains(h, "i/a") ||
-				strings.Contains(h, "active") || strings.Contains(h, "有效"):
-				field = "activeFlag"
-			case strings.Contains(h, "二手零件") || strings.Contains(h, "二手件") ||
-				strings.Contains(h, "alternate") || strings.Contains(h, "旧零件") || strings.Contains(h, "gno"):
-				field = "alternateNo"
-			case strings.Contains(h, "关联零件") || strings.Contains(h, "相关零件") ||
-				strings.Contains(h, "relatedpart") || strings.Contains(h, "组装件"):
-				field = "relatedPart"
-			}
-			if field != "" {
-				cur.assign(field, c)
-			}
+	raw := cleanCellText(base)
+	if strings.Contains(raw, "&") && !strings.Contains(raw, " & ") {
+		parts := strings.Split(raw, "&")
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
 		}
-		if hasBHS {
-			return r, cur
-		}
+		raw = strings.Join(parts, " & ")
 	}
-	return -1, mapping
-}
-
-func getCell(row []string, col int) string {
-	if col >= 0 && col < len(row) {
-		return cleanCellText(row[col])
-	}
-	return ""
-}
-
-// getRawCell keeps the line breaks a combined Description column uses to
-// separate the English and Chinese names.
-func getRawCell(row []string, col int) string {
-	if col >= 0 && col < len(row) {
-		return row[col]
-	}
-	return ""
+	return cleanCellText(raw)
 }
 
 func hasCJK(s string) bool {
@@ -282,31 +108,23 @@ func hasCJK(s string) bool {
 	return false
 }
 
-// splitDescription splits one Description column into the Chinese and English
-// names that most Master E-lists keep on separate lines
-// ("Copacitor\n电容").
-func splitDescription(raw string) (cn, en string) {
-	raw = strings.ReplaceAll(raw, "\r", "")
-	var cnParts, enParts []string
-	for _, line := range strings.Split(raw, "\n") {
-		line = cleanCellText(line)
-		if line == "" {
+func splitDescription(raw string) (string, string) {
+	var cn, en []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(raw, "\r", ""), "\n") {
+		if line = cleanCellText(line); line == "" {
 			continue
 		}
 		if hasCJK(line) {
-			cnParts = append(cnParts, line)
+			cn = append(cn, line)
 		} else {
-			enParts = append(enParts, line)
+			en = append(en, line)
 		}
 	}
-	return strings.Join(cnParts, " "), strings.Join(enParts, " ")
+	return strings.Join(cn, " "), strings.Join(en, " ")
 }
 
-// cleanBHS removes spacing, repairs numbers Excel stored in scientific
-// notation, and treats a cell with no letter or digit as empty.
 func cleanBHS(val string) string {
-	val = cleanCellText(val)
-	val = strings.ReplaceAll(val, " ", "")
+	val = strings.ReplaceAll(cleanCellText(val), " ", "")
 	if scientificRe.MatchString(val) {
 		var f float64
 		if _, err := fmt.Sscanf(val, "%g", &f); err == nil && f < 1e15 {
@@ -321,33 +139,16 @@ func cleanBHS(val string) string {
 	return ""
 }
 
-func looksLikeSectionRow(values ...string) bool {
-	joined := strings.TrimSpace(strings.Join(values, " "))
-	if joined == "" {
-		return false
-	}
-	for _, prefix := range []string{"===", "---", "***", "###"} {
-		if strings.HasPrefix(joined, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// rowStatus maps the sheet, category and activation column onto the three
-// statuses the database allows.
 func rowStatus(sheet, category, activeFlag string) string {
-	lsheet := strings.ToLower(sheet)
-	lcat := strings.ToLower(category)
-	if strings.Contains(lsheet, "obsolete") || strings.Contains(lcat, "obsolete") ||
+	ls, lc := strings.ToLower(sheet), strings.ToLower(category)
+	if strings.Contains(ls, "obsolete") || strings.Contains(lc, "obsolete") ||
 		oldWordRe.MatchString(sheet) || oldWordRe.MatchString(category) ||
 		strings.Contains(sheet, "历史") || strings.Contains(category, "历史") ||
 		strings.Contains(sheet, "作废") || strings.Contains(category, "作废") {
 		return "obsolete"
 	}
-	// "Inative" is a typo in one of the production workbooks.
-	if strings.Contains(lsheet, "inactive") || strings.Contains(lcat, "inactive") ||
-		strings.Contains(lsheet, "inative") || strings.Contains(lcat, "inative") ||
+	if strings.Contains(ls, "inactive") || strings.Contains(lc, "inactive") ||
+		strings.Contains(ls, "inative") || strings.Contains(lc, "inative") ||
 		strings.Contains(sheet, "停用") || strings.Contains(category, "停用") {
 		return "inactive"
 	}
@@ -360,63 +161,310 @@ func rowStatus(sheet, category, activeFlag string) string {
 	return "active"
 }
 
-// normalizeSourceStem identifies a workbook independently of whether the
-// folder holds it as .xlsx or .xls.
 func normalizeSourceStem(filename string) string {
 	base := filepath.Base(filename)
 	return strings.ToLower(strings.TrimSuffix(base, filepath.Ext(base)))
 }
 
-// normSourceSQL matches source_file values written with either extension.
 const normSourceSQL = `lower(replace(replace(replace(source_file, '.xlsx', ''), '.xlsm', ''), '.xls', ''))`
 
-// migrateSourceFile moves rows of an older .xlsx/.xls copy of the same
-// workbook to the file the folder has now, so a format change updates parts
-// instead of adding a second copy of every row.
-func migrateSourceFile(ctx context.Context, store *Store, fileName string) {
-	stem := normalizeSourceStem(fileName)
-	_, _ = store.db.Execute(ctx, `
-		DELETE FROM source_sheets
-		WHERE `+normSourceSQL+` = ? AND lower(source_file) <> lower(?)
-	`, stem, fileName)
-	_, _ = store.db.Execute(ctx, `
-		UPDATE parts SET source_file = ?
-		WHERE `+normSourceSQL+` = ? AND lower(source_file) <> lower(?)
-	`, fileName, stem, fileName)
+// Workbook reader (.xlsx via excelize with O(1) style pre-scan, .xls via xlsReader).
+type worksheetData struct {
+	name string
+	rows [][]string
 }
 
-type workbookCandidate struct {
-	rank int
-	path string
+type workbookReader struct {
+	excel     *excelize.File
+	sheets    []worksheetData
+	err       string
+	hasRed    bool
+	redStyles map[int]bool
 }
 
-func extensionRank(ext string) int {
-	switch ext {
-	case ".xlsx":
-		return 3
-	case ".xlsm":
-		return 2
-	case ".xls":
-		return 1
+func (w *workbookReader) Close() {
+	if w != nil && w.excel != nil {
+		_ = w.excel.Close()
+		w.excel = nil
 	}
-	return 0
 }
 
-// collectWorkbooks finds Master E-list_ workbooks in the configured folders.
-// Helper spreadsheets in the same folder (replacement lists, icon catalogs,
-// price summaries) are not part of the library, so they are skipped and
-// counted. When one folder holds the same table as .xlsx and .xls, the .xlsx
-// is read.
-// collectWorkbooks finds Master E-list_ workbooks in the configured folders.
-// Workbooks are not searched recursively: the folders below a configured
-// folder are not visited, as the production library keeps its tables flat.
-// Helper spreadsheets in the same folder (replacement lists, icon catalogs,
-// price summaries) are not part of the library, so they are skipped and
-// counted. Excluded names and folders from the settings are left out. When
-// one folder holds the same table as .xlsx and .xls, the .xlsx is read.
-func collectWorkbooks(exeDir string, paths []string, excluded []string) (map[string]string, int, []string) {
-	candidates := map[string]workbookCandidate{}
-	skipped := 0
+func openWorkbook(filePath string) (*workbookReader, error) {
+	if strings.EqualFold(filepath.Ext(filePath), ".xls") {
+		book, err := xls.OpenFile(filePath)
+		if err != nil {
+			return nil, err
+		}
+		wb := &workbookReader{}
+		for i := range book.GetNumberSheets() {
+			sheet, err := book.GetSheet(i)
+			if err != nil {
+				if wb.err == "" {
+					wb.err = fmt.Sprintf("第 %d 个工作表读取失败: %v", i+1, err)
+				}
+				continue
+			}
+			rows := make([][]string, 0, sheet.GetNumberRows())
+			for _, row := range sheet.GetRows() {
+				cols := row.GetCols()
+				cells := make([]string, len(cols))
+				for j, cell := range cols {
+					cells[j] = cell.GetString()
+				}
+				rows = append(rows, cells)
+			}
+			wb.sheets = append(wb.sheets, worksheetData{sheet.GetName(), rows})
+		}
+		return wb, nil
+	}
+	f, err := excelize.OpenFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	wb := &workbookReader{excel: f, redStyles: map[int]bool{}}
+	// Pre-scan stylesheet once: if no style has a red font/fill, skip per-cell style lookups.
+	if f.Styles != nil && f.Styles.CellXfs != nil {
+		for id := range len(f.Styles.CellXfs.Xf) {
+			if st, err := f.GetStyle(id); err == nil && styleIsRed(st) {
+				wb.redStyles[id] = true
+				wb.hasRed = true
+			} else {
+				wb.redStyles[id] = false
+			}
+		}
+	}
+	for _, name := range f.GetSheetList() {
+		rows, err := f.GetRows(name)
+		if err != nil {
+			if wb.err == "" {
+				wb.err = fmt.Sprintf("工作表 %s 读取失败: %v", name, err)
+			}
+			continue
+		}
+		wb.sheets = append(wb.sheets, worksheetData{name, rows})
+	}
+	return wb, nil
+}
+
+func (w *workbookReader) cellRed(sheet string, row, col int) bool {
+	if !w.hasRed || w.excel == nil || row < 1 || col < 1 {
+		return false
+	}
+	cell, err := excelize.CoordinatesToCellName(col, row)
+	if err != nil {
+		return false
+	}
+	id, err := w.excel.GetCellStyle(sheet, cell)
+	return err == nil && w.redStyles[id]
+}
+
+func styleIsRed(st *excelize.Style) bool {
+	if st == nil {
+		return false
+	}
+	if st.Font != nil && (isRedColor(st.Font.Color) || st.Font.ColorIndexed == 2) {
+		return true
+	}
+	return slices.ContainsFunc(st.Fill.Color, isRedColor)
+}
+
+func isRedColor(v string) bool {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "#")
+	if len(v) > 6 {
+		v = v[len(v)-6:]
+	}
+	if len(v) != 6 {
+		return false
+	}
+	r, e1 := strconv.ParseInt(v[0:2], 16, 64)
+	g, e2 := strconv.ParseInt(v[2:4], 16, 64)
+	b, e3 := strconv.ParseInt(v[4:6], 16, 64)
+	return e1 == nil && e2 == nil && e3 == nil && r >= 0xB0 && g <= 0x80 && b <= 0x80
+}
+
+// Column mapping & header detection.
+const (
+	colBHS = iota
+	colDescCN
+	colDescEN
+	colDescCombo
+	colSpec
+	colMfr
+	colOrderNo
+	colUnit
+	colDispo
+	colCert
+	colMachine
+	colRemark
+	colImportFlag
+	colPrice
+	colSpareLevel
+	colActiveFlag
+	colAlternateNo
+	colRelatedPart
+	colCount
+)
+
+type colMapping struct {
+	cols [colCount]int
+	alt  *colMapping
+}
+
+func emptyMapping() colMapping {
+	var m colMapping
+	for i := range m.cols {
+		m.cols[i] = -1
+	}
+	return m
+}
+
+func (m *colMapping) assign(f, c int) {
+	if m.cols[f] == -1 {
+		m.cols[f] = c
+		return
+	}
+	if m.alt == nil {
+		alt := emptyMapping()
+		m.alt = &alt
+	}
+	if m.alt.cols[f] == -1 {
+		m.alt.cols[f] = c
+	}
+}
+
+var headerRules = []struct {
+	field int
+	subs  []string
+	exact []string
+}{
+	{colDescCN, []string{"descriptioncn", "中文"}, []string{"零件名称中文"}},
+	{colDescEN, []string{"descriptionen", "英文"}, []string{"零件名称英文"}},
+	{colDescCombo, []string{"description", "零件名称"}, []string{"名称", "品名"}},
+	{colSpec, []string{"specification", "型号", "规格"}, []string{"type"}},
+	{colMfr, []string{"manufacture", "品牌", "供应商", "厂商", "制作商", "制造商", "生产商"}, nil},
+	{colOrderNo, []string{"idno", "订货号", "orderno"}, nil},
+	{colUnit, []string{"unit", "单位"}, nil},
+	{colDispo, []string{"dispo", "属性"}, nil},
+	{colCert, []string{"cert", "认证"}, nil},
+	{colMachine, []string{"machine", "机型", "功能"}, nil},
+	{colRemark, []string{"remark", "备注"}, nil},
+	{colImportFlag, []string{"import", "whr", "进口"}, nil},
+	{colPrice, []string{"price", "价格", "单价"}, nil},
+	{colSpareLevel, []string{"spare", "备件"}, nil},
+	{colActiveFlag, []string{"激活", "i/a", "active", "有效"}, nil},
+	{colAlternateNo, []string{"二手零件", "二手件", "alternate", "旧零件", "gno"}, nil},
+	{colRelatedPart, []string{"关联零件", "相关零件", "relatedpart", "组装件"}, nil},
+}
+
+func detectHeaders(rows [][]string) (int, colMapping) {
+	for r := range min(10, len(rows)) {
+		hasBHS, cur := false, emptyMapping()
+		for c, cell := range rows[r] {
+			h := normalizeHeaderName(cell)
+			if h == "" {
+				continue
+			}
+			if (strings.Contains(h, "bhs") && (strings.Contains(h, "part") || strings.Contains(h, "零件"))) ||
+				h == "bhsno" || h == "materialnumber" || h == "bhs零件号" || h == "零件号" || h == "bhs编号" {
+				cur.assign(colBHS, c)
+				hasBHS = true
+				continue
+			}
+		ruleLoop:
+			for _, rule := range headerRules {
+				for _, sub := range rule.subs {
+					if strings.Contains(h, sub) {
+						cur.assign(rule.field, c)
+						break ruleLoop
+					}
+				}
+				if slices.Contains(rule.exact, h) {
+					cur.assign(rule.field, c)
+					break
+				}
+			}
+		}
+		if hasBHS {
+			return r, cur
+		}
+	}
+	return -1, emptyMapping()
+}
+
+func getCell(row []string, col int) string {
+	if col >= 0 && col < len(row) {
+		return cleanCellText(row[col])
+	}
+	return ""
+}
+
+func partsFromRow(row []string, m colMapping, fileName, sheetName, category string, sourceRow int64, red bool) []*Part {
+	primary := partFromRowWith(row, &m, fileName, sheetName, category, sourceRow, nil, red)
+	var parts []*Part
+	if primary != nil {
+		parts = append(parts, primary)
+	}
+	if m.alt != nil && m.alt.cols[colBHS] >= 0 {
+		if sec := partFromRowWith(row, m.alt, fileName, sheetName, category, sourceRow, &m, false); sec != nil &&
+			(primary == nil || sec.BHSNo != primary.BHSNo || sec.Spec != primary.Spec || sec.DescriptionCN != primary.DescriptionCN) {
+			parts = append(parts, sec)
+		}
+	}
+	return parts
+}
+
+func partFromRowWith(row []string, m *colMapping, fileName, sheetName, category string, sourceRow int64, fb *colMapping, red bool) *Part {
+	shared := func(f int) string {
+		if m.cols[f] >= 0 {
+			if v := getCell(row, m.cols[f]); v != "" {
+				return v
+			}
+		}
+		if fb != nil && fb.cols[f] >= 0 {
+			return getCell(row, fb.cols[f])
+		}
+		return ""
+	}
+	bhsNo := cleanBHS(getCell(row, m.cols[colBHS]))
+	descCN, descEN := getCell(row, m.cols[colDescCN]), getCell(row, m.cols[colDescEN])
+	if c := m.cols[colDescCombo]; c >= 0 && c < len(row) && (descCN == "" || descEN == "") {
+		cn, en := splitDescription(row[c])
+		descCN, descEN = valueOr(descCN, cn), valueOr(descEN, en)
+	}
+	if (descCN != "" || descEN != "") && !hasCJK(descCN) && hasCJK(descEN) {
+		descCN, descEN = descEN, descCN
+	}
+	spec := shared(colSpec)
+	if (bhsNo == "" && descCN == "" && descEN == "") ||
+		(bhsNo != "" && len([]rune(bhsNo)) < 6 && descCN == "" && descEN == "" && spec == "" && shared(colMfr) == "" && shared(colOrderNo) == "") {
+		return nil
+	}
+	joined := strings.TrimSpace(bhsNo + " " + descCN + " " + descEN + " " + spec)
+	for _, pfx := range []string{"===", "---", "***", "###"} {
+		if strings.HasPrefix(joined, pfx) {
+			return nil
+		}
+	}
+	activeFlag := shared(colActiveFlag)
+	return &Part{
+		BHSNo: bhsNo, DescriptionCN: descCN, DescriptionEN: descEN, Spec: spec,
+		Manufacturer: shared(colMfr), OrderNo: shared(colOrderNo), Category: category, Subcategory: sheetName,
+		Unit: valueOr(shared(colUnit), "个"), Dispo: shared(colDispo), Cert: shared(colCert), Machine: shared(colMachine),
+		ImportFlag: shared(colImportFlag), Remark: shared(colRemark), Price: shared(colPrice),
+		SpareLevel: shared(colSpareLevel), ActiveFlag: activeFlag, AlternateNo: shared(colAlternateNo),
+		RelatedPart: shared(colRelatedPart), Status: rowStatus(sheetName, category, activeFlag),
+		Discontinued: red, SourceFile: fileName, SourceSheet: sheetName, SourceRow: sourceRow,
+	}
+}
+
+// Workbook discovery, local cache, and Excel COM opener.
+func collectWorkbooks(exeDir string, paths, excluded []string) (map[string]string, int, []string) {
+	type cand struct {
+		rank int
+		path string
+	}
+	extRank := map[string]int{".xlsx": 3, ".xlsm": 2, ".xls": 1}
+	cands, skipped := map[string]cand{}, 0
 	var notes []string
 	for _, p := range paths {
 		dir := resolveConfiguredDir(exeDir, p)
@@ -428,78 +476,306 @@ func collectWorkbooks(exeDir string, paths []string, excluded []string) (map[str
 			notes = append(notes, fmt.Sprintf("%s: %v", dir, err))
 			continue
 		}
-		for _, entry := range entries {
-			if entry.IsDir() || strings.HasPrefix(entry.Name(), "~$") {
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), "~$") {
 				continue
 			}
-			name := entry.Name()
-			ext := strings.ToLower(filepath.Ext(name))
-			rank := extensionRank(ext)
+			name := e.Name()
+			rank := extRank[strings.ToLower(filepath.Ext(name))]
 			if rank == 0 {
 				continue
 			}
 			full := filepath.Join(dir, name)
-			if workbookExcluded(exeDir, name, full, excluded) {
-				skipped++
-				continue
-			}
-			if !strings.HasPrefix(strings.ToLower(name), "master e-list_") {
+			if workbookExcluded(exeDir, name, full, excluded) || !strings.HasPrefix(strings.ToLower(name), "master e-list_") {
 				skipped++
 				continue
 			}
 			stem := normalizeSourceStem(name)
-			if cur, ok := candidates[stem]; !ok || rank > cur.rank {
-				candidates[stem] = workbookCandidate{rank: rank, path: full}
+			if cur, ok := cands[stem]; !ok || rank > cur.rank {
+				cands[stem] = cand{rank, full}
 			}
 		}
 	}
-	files := make(map[string]string, len(candidates))
-	for _, cand := range candidates {
-		files[filepath.Base(cand.path)] = cand.path
+	files := make(map[string]string, len(cands))
+	for _, c := range cands {
+		files[filepath.Base(c.path)] = c.path
 	}
 	return files, skipped, notes
 }
 
-// workbookExcluded reports whether a workbook, by name or path, or the folder
-// holding it, is on the settings' exclusion list. A line is compared as a
-// file name, a full path, and a path prefix, so both "Master E-list_.xlsx"
-// and a full path work, as does a folder that excludes everything inside it.
 func workbookExcluded(exeDir, name, fullPath string, excluded []string) bool {
-	cleanFull := filepath.Clean(fullPath)
-	lowerFull := strings.ToLower(cleanFull)
+	lowerFull := strings.ToLower(filepath.Clean(fullPath))
 	for _, raw := range excluded {
 		entry := strings.TrimSpace(raw)
 		if entry == "" {
 			continue
 		}
-		// A bare file name matches any folder's file of that name.
-		bare := filepath.Base(entry)
-		if strings.EqualFold(bare, name) && !strings.ContainsAny(entry, `/\`) {
+		if strings.EqualFold(filepath.Base(entry), name) && !strings.ContainsAny(entry, `/\`) {
 			return true
 		}
 		entry = filepath.Clean(entry)
 		if !filepath.IsAbs(entry) && !strings.HasPrefix(entry, `\`) {
 			entry = filepath.Join(exeDir, entry)
 		}
-		lowerEntry := strings.ToLower(entry)
-		if strings.EqualFold(entry, cleanFull) {
-			return true
-		}
-		// A folder line excludes what it holds.
-		if lowerFull == lowerEntry || strings.HasPrefix(lowerFull, lowerEntry+`\`) {
+		le := strings.ToLower(entry)
+		if lowerFull == le || strings.HasPrefix(lowerFull, le+`\`) {
 			return true
 		}
 	}
 	return false
 }
 
+func localWorkbookDir(exeDir string) string { return filepath.Join(exeDir, "data", "workbooks") }
+
+func localWorkbookPath(exeDir, fileName string) string {
+	stem := strings.TrimSuffix(fileName, filepath.Ext(fileName))
+	sum := sha256.Sum256([]byte(strings.ToLower(stem)))
+	return filepath.Join(localWorkbookDir(exeDir), sanitizeFileName(stem)+" _"+hex.EncodeToString(sum[:6])+filepath.Ext(fileName))
+}
+
+func localWorkbookFor(exeDir, fileName string) string {
+	if dst := localWorkbookPath(exeDir, fileName); fileExists(dst) {
+		return dst
+	}
+	return ""
+}
+
+func hasLocalWorkbooks(exeDir string) bool {
+	entries, err := os.ReadDir(localWorkbookDir(exeDir))
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+		return !e.IsDir() && strings.HasPrefix(strings.ToLower(e.Name()), "master e-list_")
+	})
+}
+
+func syncLocalWorkbooks(exeDir string, files map[string]string) (copied, unchanged, missing int, notes []string) {
+	if err := os.MkdirAll(localWorkbookDir(exeDir), 0o755); err != nil {
+		return 0, 0, 0, []string{err.Error()}
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, src := range files {
+		wg.Add(1)
+		go func(sourcePath string) {
+			defer wg.Done()
+			fileName := filepath.Base(sourcePath)
+			dst := localWorkbookPath(exeDir, fileName)
+			srcInfo, err := os.Stat(sourcePath)
+			if err != nil {
+				return
+			}
+			if dstInfo, err := os.Stat(dst); err == nil && dstInfo.Size() == srcInfo.Size() && !dstInfo.ModTime().Before(srcInfo.ModTime()) {
+				mu.Lock()
+				unchanged++
+				mu.Unlock()
+				return
+			}
+			err = copyFileAtomic(sourcePath, dst)
+			mu.Lock()
+			if err != nil {
+				missing++
+				notes = append(notes, fmt.Sprintf("%s: %v", fileName, err))
+			} else {
+				copied++
+			}
+			mu.Unlock()
+		}(src)
+	}
+	wg.Wait()
+	return
+}
+
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o666)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	if fi, err := os.Stat(src); err == nil {
+		_ = os.Chtimes(tmp, time.Now(), fi.ModTime())
+	}
+	_ = os.Remove(dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+var shellOpenPath = func(path string) error { return mygo.Shell.OpenPath(path) }
+
+func openWorkbookInExcel(exeDir, fileName, password string, usePassword bool) error {
+	path := localWorkbookFor(exeDir, fileName)
+	if path == "" {
+		return fmt.Errorf("本地还没有这份原表的副本，请先同步原表")
+	}
+	if usePassword && password != "" && openInExcelWithPassword(path, password) == nil {
+		return nil
+	}
+	return shellOpenPath(path)
+}
+
+func openInExcelWithPassword(path, password string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
+	defer ole.CoUninitialize()
+	unknown, err := oleutil.CreateObject("Excel.Application")
+	if err != nil {
+		return fmt.Errorf("Excel 不可用: %w", err)
+	}
+	defer unknown.Release()
+	excel, err := unknown.QueryInterface(ole.IID_IDispatch)
+	if err != nil {
+		return err
+	}
+	defer excel.Release()
+	_, _ = oleutil.PutProperty(excel, "Visible", false)
+	_, _ = oleutil.PutProperty(excel, "DisplayAlerts", false)
+	wbVar, err := oleutil.GetProperty(excel, "Workbooks")
+	if err != nil {
+		return fmt.Errorf("无法取得 Excel 工作簿集合: %w", err)
+	}
+	books := wbVar.ToIDispatch()
+	if books == nil {
+		return fmt.Errorf("Excel 未返回工作簿集合")
+	}
+	defer books.Release()
+	var opened *ole.VARIANT
+	if password != "" {
+		opened, err = oleutil.CallMethod(books, "Open", path, nil, true, nil, password)
+	} else {
+		opened, err = oleutil.CallMethod(books, "Open", path, nil, true, nil, nil, nil, true, nil, nil, true, false, nil, false, false, nil)
+	}
+	if err != nil {
+		return err
+	}
+	opened.Clear()
+	_ = oleutil.MustPutProperty(excel, "DisplayAlerts", true)
+	_, err = oleutil.PutProperty(excel, "Visible", true)
+	return err
+}
+
+// High-performance in-memory diffing + SHA-256 fingerprint + batched single-transaction sync.
 type existingImport struct {
 	id     int64
 	origin string
 	p      Part
 }
+type rowKey struct {
+	sheet, key string
+	row        int64
+}
+type sheetKey struct{ sheet, key string }
+type bhsSpecKey struct{ bhs, spec string }
 
-func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths []string, excluded []string, dryRun bool) (*SyncResult, error) {
+type workbookExistingIndex struct {
+	byRow      map[rowKey]*existingImport
+	bySheetKey map[sheetKey][]*existingImport
+	byBHSSpec  map[bhsSpecKey][]*existingImport
+}
+
+func loadWorkbookExisting(ctx context.Context, store *Store, stem string) (*workbookExistingIndex, error) {
+	rows, err := store.db.Query(ctx, `SELECT id,origin,bhs_no,description_cn,description_en,spec,manufacturer,order_no,category,subcategory,unit,dispo,cert,machine,import_flag,remark,price,spare_level,active_flag,alternate_no,related_part,status,extra_json,source_file,source_sheet,source_row FROM parts WHERE `+normSourceSQL+`=?`, stem)
+	if err != nil {
+		return nil, err
+	}
+	idx := &workbookExistingIndex{
+		byRow:      make(map[rowKey]*existingImport, len(rows.Values)),
+		bySheetKey: make(map[sheetKey][]*existingImport, len(rows.Values)),
+		byBHSSpec:  make(map[bhsSpecKey][]*existingImport, len(rows.Values)),
+	}
+	for _, v := range rows.Values {
+		p := Part{
+			BHSNo: asStr(v, 2), DescriptionCN: asStr(v, 3), DescriptionEN: asStr(v, 4), Spec: asStr(v, 5),
+			Manufacturer: asStr(v, 6), OrderNo: asStr(v, 7), Category: asStr(v, 8), Subcategory: asStr(v, 9),
+			Unit: asStr(v, 10), Dispo: asStr(v, 11), Cert: asStr(v, 12), Machine: asStr(v, 13),
+			ImportFlag: asStr(v, 14), Remark: asStr(v, 15), Price: asStr(v, 16), SpareLevel: asStr(v, 17),
+			ActiveFlag: asStr(v, 18), AlternateNo: asStr(v, 19), RelatedPart: asStr(v, 20), Status: asStr(v, 21),
+			ExtraJSON: asStr(v, 22), SourceFile: asStr(v, 23), SourceSheet: asStr(v, 24), SourceRow: asInt(v, 25),
+		}
+		p.Discontinued = strings.Contains(p.ExtraJSON, `"discontinued":true`)
+		item := &existingImport{asInt(v, 0), asStr(v, 1), p}
+		k := valueOr(p.BHSNo, p.DescriptionCN)
+		if _, ok := idx.byRow[rowKey{p.SourceSheet, k, p.SourceRow}]; !ok {
+			idx.byRow[rowKey{p.SourceSheet, k, p.SourceRow}] = item
+		}
+		idx.bySheetKey[sheetKey{p.SourceSheet, k}] = append(idx.bySheetKey[sheetKey{p.SourceSheet, k}], item)
+		if p.BHSNo != "" {
+			idx.byBHSSpec[bhsSpecKey{p.BHSNo, p.Spec}] = append(idx.byBHSSpec[bhsSpecKey{p.BHSNo, p.Spec}], item)
+		}
+	}
+	return idx, nil
+}
+
+func (idx *workbookExistingIndex) find(sheet string, sourceRow int64, fresh *Part) *existingImport {
+	k := valueOr(fresh.BHSNo, fresh.DescriptionCN)
+	if hit := idx.byRow[rowKey{sheet, k, sourceRow}]; hit != nil {
+		return hit
+	}
+	for _, hit := range idx.bySheetKey[sheetKey{sheet, k}] {
+		if importedPartEqual(&hit.p, fresh, true) {
+			return hit
+		}
+	}
+	if fresh.BHSNo != "" {
+		if hits := idx.byBHSSpec[bhsSpecKey{fresh.BHSNo, fresh.Spec}]; len(hits) == 1 && importedPartEqual(&hits[0].p, fresh, false) {
+			return hits[0]
+		}
+	}
+	return nil
+}
+
+func importedPartEqual(old, fresh *Part, checkSheet bool) bool {
+	return normalizeSourceStem(old.SourceFile) == normalizeSourceStem(fresh.SourceFile) &&
+		old.BHSNo == fresh.BHSNo && old.DescriptionCN == fresh.DescriptionCN && old.DescriptionEN == fresh.DescriptionEN &&
+		old.Spec == fresh.Spec && old.Manufacturer == fresh.Manufacturer && old.OrderNo == fresh.OrderNo &&
+		old.Category == fresh.Category && old.Subcategory == fresh.Subcategory && old.Unit == fresh.Unit &&
+		old.Dispo == fresh.Dispo && old.Cert == fresh.Cert && old.Machine == fresh.Machine &&
+		old.ImportFlag == fresh.ImportFlag && old.Remark == fresh.Remark && old.Price == fresh.Price &&
+		old.SpareLevel == fresh.SpareLevel && old.ActiveFlag == fresh.ActiveFlag &&
+		old.AlternateNo == fresh.AlternateNo && old.RelatedPart == fresh.RelatedPart &&
+		old.Status == fresh.Status && old.Discontinued == fresh.Discontinued &&
+		(!checkSheet || old.SourceSheet == fresh.SourceSheet)
+}
+
+func discontinuedExtra(d bool) string {
+	if d {
+		return `{"discontinued":true}`
+	}
+	return "{}"
+}
+
+func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths, excluded []string, dryRun bool) (*SyncResult, error) {
 	res := &SyncResult{DryRun: dryRun}
 	now := time.Now().Format(time.RFC3339)
 
@@ -512,19 +788,20 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 	}
 	res.FilesScanned = len(files)
 
-	// Import from the app's own copy of each workbook. The source folders may
-	// be network shares: reading the local copies keeps the import fast and
-	// reliable, and leaves the originals untouched.
 	if !dryRun {
-		copied, unchanged, missing, copyNotes := syncLocalWorkbooks(exeDir, files)
-		res.LocalCopies = copied
-		res.LocalCopiesKept = unchanged
-		res.LocalCopiesFailed = missing
-		res.Errors = append(res.Errors, copyNotes...)
+		res.LocalCopies, res.LocalCopiesKept, res.LocalCopiesFailed, notes = syncLocalWorkbooks(exeDir, files)
+		res.Errors = append(res.Errors, notes...)
 		for name := range files {
 			if local := localWorkbookFor(exeDir, name); local != "" {
 				files[name] = local
 			}
+		}
+	}
+
+	savedFP := map[string]string{}
+	if rows, err := store.db.Query(ctx, `SELECT key,value FROM meta WHERE key LIKE 'wb_fp:%'`); err == nil {
+		for _, v := range rows.Values {
+			savedFP[asStr(v, 0)] = asStr(v, 1)
 		}
 	}
 
@@ -534,93 +811,141 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 	}
 	slices.Sort(names)
 
+	var stmts []sqlite.Statement
+	var toInsert []*Part
+	anyChanged := false
+
 	for _, fileName := range names {
-		workbook, err := openWorkbook(files[fileName])
+		stem := normalizeSourceStem(fileName)
+		fpKey := "wb_fp:" + stem
+		sha, _ := fileSHA256(files[fileName])
+		if sha != "" && savedFP[fpKey] != "" {
+			if parts := strings.Split(savedFP[fpKey], "|"); len(parts) == 4 && parts[0] == sha {
+				sh, _ := strconv.Atoi(parts[1])
+				unc, _ := strconv.Atoi(parts[2])
+				man, _ := strconv.Atoi(parts[3])
+				res.SheetsScanned, res.UnchangedParts, res.ManualPreserved = res.SheetsScanned+sh, res.UnchangedParts+unc, res.ManualPreserved+man
+				continue
+			}
+		}
+
+		wb, err := openWorkbook(files[fileName])
 		if err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: 打开失败: %v", fileName, err))
 			continue
 		}
-		if workbook.err != "" {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s: %s", fileName, workbook.err))
+		if wb.err != "" {
+			res.Errors = append(res.Errors, fmt.Sprintf("%s: %s", fileName, wb.err))
 		}
-		category := categoryFromFilename(fileName)
-		if !dryRun {
-			migrateSourceFile(ctx, store, fileName)
+		existingIdx, err := loadWorkbookExisting(ctx, store, stem)
+		if err != nil {
+			wb.Close()
+			res.Errors = append(res.Errors, fmt.Sprintf("%s: 读取已有记录失败: %v", fileName, err))
+			continue
+		}
+		if !dryRun && len(existingIdx.byRow) > 0 {
+			stmts = append(stmts,
+				sqlite.Statement{SQL: `DELETE FROM source_sheets WHERE ` + normSourceSQL + `=? AND lower(source_file)<>lower(?)`, Args: []any{stem, fileName}},
+				sqlite.Statement{SQL: `UPDATE parts SET source_file=? WHERE ` + normSourceSQL + `=? AND lower(source_file)<>lower(?)`, Args: []any{fileName, stem, fileName}},
+			)
 		}
 
-		for _, sheet := range workbook.sheets {
+		category := categoryFromFilename(fileName)
+		wbSheets, wbImported, wbManual := 0, 0, 0
+		for _, sheet := range wb.sheets {
 			if len(sheet.rows) == 0 {
 				continue
 			}
-			res.SheetsScanned++
+			wbSheets++
 			headerIdx, m := detectHeaders(sheet.rows)
-			if headerIdx < 0 || m.bhsNo < 0 {
+			if headerIdx < 0 || m.cols[colBHS] < 0 {
 				continue
 			}
 			if !dryRun {
-				_, _ = store.db.Execute(ctx, `
-					INSERT OR IGNORE INTO source_sheets (source_file, source_sheet, category)
-					VALUES (?, ?, ?)
-				`, fileName, sheet.name, category)
+				stmts = append(stmts, sqlite.Statement{
+					SQL: `INSERT OR IGNORE INTO source_sheets (source_file,source_sheet,category) VALUES (?,?,?)`, Args: []any{fileName, sheet.name, category},
+				})
 			}
-
 			for r := headerIdx + 1; r < len(sheet.rows); r++ {
-				red := workbook.cellRed(sheet.name, r+1, m.bhsNo+1)
+				red := wb.cellRed(sheet.name, r+1, m.cols[colBHS]+1)
 				for _, p := range partsFromRow(sheet.rows[r], m, fileName, sheet.name, category, int64(r+1), red) {
 					if red {
-						// The production sheets mark a disused part by painting
-						// its number red; it stays listed as historical.
 						p.Status = "obsolete"
 					}
-					p.Origin = "import"
-					p.SearchText = partSearchText(p)
-
-					existing, err := findExistingImport(ctx, store, fileName, sheet.name, p.SourceRow, p)
-					if err != nil {
-						res.Errors = append(res.Errors, fmt.Sprintf("%s / %s 第 %d 行: %v", fileName, sheet.name, p.SourceRow, err))
-						continue
-					}
+					p.Origin, p.SearchText = "import", partSearchText(p)
+					existing := existingIdx.find(sheet.name, p.SourceRow, p)
 					if existing == nil {
 						res.NewPartsAdded++
+						wbImported++
+						anyChanged = true
 						if !dryRun {
-							if err := insertImportedPart(ctx, store, p, now); err != nil {
-								res.Errors = append(res.Errors, fmt.Sprintf("%s / %s 第 %d 行: %v", fileName, sheet.name, p.SourceRow, err))
-							}
+							toInsert = append(toInsert, p)
 						}
-						continue
-					}
-					if existing.origin == "manual" {
+					} else if existing.origin == "manual" {
 						res.ManualPreserved++
-						continue
-					}
-					if importedPartEqual(&existing.p, p) {
+						wbManual++
+					} else if importedPartEqual(&existing.p, p, true) {
 						res.UnchangedParts++
-						continue
-					}
-					res.UpdatedParts++
-					if os.Getenv("MASTERLIST_DEBUG_SYNC") != "" && res.UpdatedParts <= 30 {
-						fmt.Fprintf(os.Stderr, "UPDATE id=%d oldRow=%d newRow=%d :: %s\n",
-							existing.id, existing.p.SourceRow, p.SourceRow, partDiff(&existing.p, p))
-					}
-					if !dryRun {
-						if err := updateImportedPart(ctx, store, existing.id, p, now); err != nil {
-							res.Errors = append(res.Errors, fmt.Sprintf("%s / %s 第 %d 行: %v", fileName, sheet.name, p.SourceRow, err))
+						wbImported++
+					} else {
+						res.UpdatedParts++
+						wbImported++
+						anyChanged = true
+						if !dryRun {
+							stmts = append(stmts, sqlite.Statement{
+								SQL: `UPDATE parts SET bhs_no=?,description_cn=?,description_en=?,spec=?,manufacturer=?,order_no=?,category=?,subcategory=?,unit=?,dispo=?,cert=?,machine=?,import_flag=?,remark=?,price=?,spare_level=?,active_flag=?,alternate_no=?,related_part=?,status=?,search_text=?,extra_json=?,source_file=?,source_sheet=?,source_row=?,updated_at=? WHERE id=?`,
+								Args: []any{
+									p.BHSNo, p.DescriptionCN, p.DescriptionEN, p.Spec, p.Manufacturer, p.OrderNo,
+									p.Category, p.Subcategory, p.Unit, p.Dispo, p.Cert, p.Machine, p.ImportFlag, p.Remark,
+									p.Price, p.SpareLevel, p.ActiveFlag, p.AlternateNo, p.RelatedPart, p.Status,
+									p.SearchText, discontinuedExtra(p.Discontinued), p.SourceFile, p.SourceSheet, p.SourceRow, now, existing.id,
+								},
+							})
 						}
 					}
 				}
 			}
 		}
-		workbook.Close()
+		wb.Close()
+		res.SheetsScanned += wbSheets
+		if !dryRun && sha != "" {
+			stmts = append(stmts, sqlite.Statement{
+				SQL:  `INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)`,
+				Args: []any{fpKey, fmt.Sprintf("%s|%d|%d|%d", sha, wbSheets, wbImported, wbManual)},
+			})
+		}
 	}
 
-	if !dryRun {
-		_, _ = store.db.Execute(ctx, `
-			INSERT OR REPLACE INTO meta (key, value) VALUES ('imported_at', ?)
-		`, time.Now().Format("2006.01.02 / 15:04"))
-		_, _ = store.db.Execute(ctx, `
-			INSERT INTO activity (action, title, detail, operator, created_at)
-			VALUES ('excel_sync', '从 Excel 原表同步', ?, '设计同步', ?)
-		`, fmt.Sprintf("新增 %d 件，更新 %d 件，保护手工维护 %d 件", res.NewPartsAdded, res.UpdatedParts, res.ManualPreserved), now)
+	if !dryRun && (anyChanged || len(stmts) > 0) {
+		const batchSize = 35
+		const rowPH = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+		for i := 0; i < len(toInsert); i += batchSize {
+			batch := toInsert[i:min(i+batchSize, len(toInsert))]
+			var sb strings.Builder
+			sb.WriteString(`INSERT INTO parts (bhs_no,description_cn,description_en,spec,manufacturer,order_no,category,subcategory,unit,dispo,cert,machine,import_flag,remark,price,spare_level,active_flag,alternate_no,related_part,status,origin,search_text,extra_json,source_file,source_sheet,source_row,created_at,updated_at) VALUES `)
+			args := make([]any, 0, len(batch)*28)
+			for j, p := range batch {
+				if j > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(rowPH)
+				args = append(args,
+					p.BHSNo, p.DescriptionCN, p.DescriptionEN, p.Spec, p.Manufacturer, p.OrderNo,
+					p.Category, p.Subcategory, p.Unit, p.Dispo, p.Cert, p.Machine, p.ImportFlag, p.Remark,
+					p.Price, p.SpareLevel, p.ActiveFlag, p.AlternateNo, p.RelatedPart, p.Status, "import",
+					p.SearchText, discontinuedExtra(p.Discontinued), p.SourceFile, p.SourceSheet, p.SourceRow, now, now,
+				)
+			}
+			stmts = append(stmts, sqlite.Statement{SQL: sb.String(), Args: args})
+		}
+		stmts = append(stmts,
+			sqlite.Statement{SQL: `INSERT OR REPLACE INTO meta (key,value) VALUES ('imported_at',?)`, Args: []any{time.Now().Format("2006.01.02 / 15:04")}},
+			sqlite.Statement{SQL: `INSERT INTO activity (action,title,detail,operator,created_at) VALUES ('excel_sync','从 Excel 原表同步',?,'设计同步',?)`,
+				Args: []any{fmt.Sprintf("新增 %d 件，更新 %d 件，保护手工维护 %d 件", res.NewPartsAdded, res.UpdatedParts, res.ManualPreserved), now}},
+		)
+		if _, err := store.db.Transaction(ctx, stmts); err != nil {
+			return res, err
+		}
 	}
 
 	skipNote := ""
@@ -637,374 +962,68 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 	return res, nil
 }
 
-// partsFromRow reads one data row into one part, or two when the workbook
-// carries a second number/name pair (a relay kit with its component, or an
-// inactive part beside its replacement). Empty and decorative rows produce
-// none.
-func partsFromRow(row []string, m colMapping, fileName, sheetName, category string, sourceRow int64, red bool) []*Part {
-	primary := partFromRowWith(row, &m, fileName, sheetName, category, sourceRow, nil, red)
-	var parts []*Part
-	if primary != nil {
-		parts = append(parts, primary)
-	}
-	if m.alt == nil || m.alt.bhsNo < 0 {
-		return parts
-	}
-	second := partFromRowWith(row, m.alt, fileName, sheetName, category, sourceRow, &m, false)
-	if second == nil {
-		return parts
-	}
-	if primary == nil || second.BHSNo != primary.BHSNo ||
-		second.Spec != primary.Spec || second.DescriptionCN != primary.DescriptionCN {
-		parts = append(parts, second)
-	}
-	return parts
+type autoSyncState struct {
+	mu         sync.Mutex
+	stop       chan struct{}
+	jobRunning bool
 }
 
-func partFromRowWith(row []string, m *colMapping, fileName, sheetName, category string, sourceRow int64, fallback *colMapping, red bool) *Part {
-	// shared reads a field from this group, then from the primary group
-	// when this group lacks it: a relay's components keep the system spec
-	// and brand in one pair of columns shared with the kit.
-	shared := func(field string) string {
-		if col := mappingField(m, field); col != nil && *col >= 0 {
-			if v := getCell(row, *col); v != "" {
-				return v
+func (a *app) startAutoSync() {
+	a.autoSync.mu.Lock()
+	defer a.autoSync.mu.Unlock()
+	if a.autoSync.stop != nil || a.cfg.AutoSyncMinutes <= 0 {
+		return
+	}
+	stop := make(chan struct{})
+	a.autoSync.stop = stop
+	interval := time.Duration(a.cfg.AutoSyncMinutes) * time.Minute
+	go func() {
+		timer := time.NewTimer(min(interval, 5*time.Minute))
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
 			}
+			a.publish(a.runAutoSync)
+			timer.Reset(interval)
 		}
-		if fallback != nil {
-			if col := mappingField(fallback, field); col != nil && *col >= 0 {
-				return getCell(row, *col)
-			}
-		}
-		return ""
-	}
+	}()
+}
 
-	bhsNo := cleanBHS(getCell(row, m.bhsNo))
-
-	descCN := getCell(row, m.descCN)
-	descEN := getCell(row, m.descEN)
-	if m.descCombo >= 0 && (descCN == "" || descEN == "") {
-		cn, en := splitDescription(getRawCell(row, m.descCombo))
-		if descCN == "" {
-			descCN = cn
-		}
-		if descEN == "" {
-			descEN = en
-		}
-	}
-	if descCN != "" || descEN != "" {
-		cnHasCJK, enHasCJK := hasCJK(descCN), hasCJK(descEN)
-		if !cnHasCJK && enHasCJK {
-			descCN, descEN = descEN, descCN
-		}
-	}
-	spec := shared("spec")
-	// A number or a name identifies a part; a spec shared across a whole
-	// row is not a part of its own.
-	if bhsNo == "" && descCN == "" && descEN == "" {
-		return nil
-	}
-	if bhsNo != "" && len([]rune(bhsNo)) < 6 && descCN == "" && descEN == "" && spec == "" &&
-		shared("mfr") == "" && shared("orderNo") == "" {
-		return nil
-	}
-	if looksLikeSectionRow(bhsNo, descCN, descEN, spec) {
-		return nil
-	}
-
-	unit := shared("unit")
-	if unit == "" {
-		unit = "个"
-	}
-	activeFlag := shared("activeFlag")
-	return &Part{
-		BHSNo:         bhsNo,
-		DescriptionCN: descCN,
-		DescriptionEN: descEN,
-		Spec:          spec,
-		Manufacturer:  shared("mfr"),
-		OrderNo:       shared("orderNo"),
-		Category:      category,
-		Subcategory:   sheetName,
-		Unit:          unit,
-		Dispo:         shared("dispo"),
-		Cert:          shared("cert"),
-		Machine:       shared("machine"),
-		ImportFlag:    shared("importFlag"),
-		Remark:        shared("remark"),
-		Price:         shared("price"),
-		SpareLevel:    shared("spareLevel"),
-		ActiveFlag:    activeFlag,
-		AlternateNo:   shared("alternateNo"),
-		RelatedPart:   shared("relatedPart"),
-		Status:        rowStatus(sheetName, category, activeFlag),
-		Discontinued:  red,
-		SourceFile:    fileName,
-		SourceSheet:   sheetName,
-		SourceRow:     sourceRow,
+func (a *app) stopAutoSync() {
+	a.autoSync.mu.Lock()
+	defer a.autoSync.mu.Unlock()
+	if a.autoSync.stop != nil {
+		close(a.autoSync.stop)
+		a.autoSync.stop = nil
 	}
 }
 
-// findExistingImport finds the row an import updates: the same sheet and
-// row first, then the same sheet with the same number and specification (a
-// row that moved), then anywhere in the workbook with the same number and
-// specification (a renamed sheet).
-func findExistingImport(ctx context.Context, store *Store, fileName, sheet string, sourceRow int64, fresh *Part) (*existingImport, error) {
-	stem := normalizeSourceStem(fileName)
-	base := `
-		SELECT id, origin, bhs_no, description_cn, description_en, spec,
-		       manufacturer, order_no, category, subcategory, unit, dispo,
-		       cert, machine, import_flag, remark, price, spare_level,
-		       active_flag, alternate_no, related_part, status, extra_json,
-		       source_file, source_sheet, source_row
-		FROM parts
-		WHERE ` + normSourceSQL + ` = ?`
+func (a *app) restartAutoSync() { a.stopAutoSync(); a.startAutoSync() }
 
-	// One source row can name several parts, and a workbook repeats the
-	// same number in several rows with different machine ranges. A fallback
-	// therefore only accepts a candidate whose imported fields all match;
-	// otherwise the row is a second, distinct part and is inserted rather
-	// than overwriting an older row.
-	direct := base
-	var args []any
-	if fresh.BHSNo != "" {
-		direct += ` AND bhs_no = ? AND source_sheet = ? AND source_row = ? LIMIT 1`
-		args = []any{stem, fresh.BHSNo, sheet, sourceRow}
-	} else {
-		direct += ` AND description_cn = ? AND source_sheet = ? AND source_row = ? LIMIT 1`
-		args = []any{stem, fresh.DescriptionCN, sheet, sourceRow}
+func (a *app) runAutoSync() {
+	if a.store == nil || a.cfg.AutoSyncMinutes <= 0 {
+		return
 	}
-	if hit, err := queryOneImport(ctx, store, direct, args); err != nil {
-		return nil, err
-	} else if hit != nil {
-		return hit, nil
+	a.autoSync.mu.Lock()
+	if a.autoSync.jobRunning {
+		a.autoSync.mu.Unlock()
+		return
 	}
-
-	// A row that moved: look for an exact field match in the same sheet.
-	var candidates []string
-	var candidateArgs [][]any
-	if fresh.BHSNo != "" {
-		candidates = append(candidates, base+` AND bhs_no = ? AND source_sheet = ? LIMIT 20`)
-		candidateArgs = append(candidateArgs, []any{stem, fresh.BHSNo, sheet})
-	} else {
-		candidates = append(candidates, base+` AND description_cn = ? AND source_sheet = ? LIMIT 20`)
-		candidateArgs = append(candidateArgs, []any{stem, fresh.DescriptionCN, sheet})
-	}
-	// A renamed sheet: the same number and spec anywhere in the workbook.
-	if fresh.BHSNo != "" {
-		candidates = append(candidates, base+` AND bhs_no = ? AND spec = ? LIMIT 20`)
-		candidateArgs = append(candidateArgs, []any{stem, fresh.BHSNo, fresh.Spec})
-	}
-	for i, query := range candidates {
-		hits, err := queryImportCandidates(ctx, store, query, candidateArgs[i])
-		if err != nil {
-			return nil, err
-		}
-		for _, hit := range hits {
-			if sameSheet := i == 0 || i == 1; sameSheet {
-				if importedPartEqual(&hit.p, fresh) {
-					return hit, nil
-				}
-				continue
+	a.autoSync.jobRunning = true
+	a.autoSync.mu.Unlock()
+	store, exeDir, paths, excl := a.store, a.exeDir, slices.Clone(a.cfg.MasterlistPaths), slices.Clone(a.cfg.ExcludedWorkbooks)
+	go func() {
+		res, err := syncExcelMasterlist(context.Background(), store, exeDir, paths, excl, false)
+		a.publish(func() {
+			a.autoSync.mu.Lock()
+			a.autoSync.jobRunning = false
+			a.autoSync.mu.Unlock()
+			if err == nil && (res.NewPartsAdded > 0 || res.UpdatedParts > 0) {
+				_ = a.reload(0)
 			}
-			// The sheet may have been renamed: every other imported field
-			// must still match, and there must be exactly one such row.
-			if len(hits) == 1 && importedPartEqualExceptSheet(&hit.p, fresh) {
-				return hit, nil
-			}
-		}
-	}
-	return nil, nil
-}
-
-func queryOneImport(ctx context.Context, store *Store, query string, args []any) (*existingImport, error) {
-	hits, err := queryImportCandidates(ctx, store, query, args)
-	if err != nil || len(hits) == 0 {
-		return nil, err
-	}
-	return hits[0], nil
-}
-
-func queryImportCandidates(ctx context.Context, store *Store, query string, args []any) ([]*existingImport, error) {
-	rows, err := store.db.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	idx := columnIndex(rows.Columns)
-	hits := make([]*existingImport, 0, len(rows.Values))
-	for _, v := range rows.Values {
-		part := Part{
-			BHSNo:         stringValue(v, idx, "bhs_no"),
-			DescriptionCN: stringValue(v, idx, "description_cn"),
-			DescriptionEN: stringValue(v, idx, "description_en"),
-			Spec:          stringValue(v, idx, "spec"),
-			Manufacturer:  stringValue(v, idx, "manufacturer"),
-			OrderNo:       stringValue(v, idx, "order_no"),
-			Category:      stringValue(v, idx, "category"),
-			Subcategory:   stringValue(v, idx, "subcategory"),
-			Unit:          stringValue(v, idx, "unit"),
-			Dispo:         stringValue(v, idx, "dispo"),
-			Cert:          stringValue(v, idx, "cert"),
-			Machine:       stringValue(v, idx, "machine"),
-			ImportFlag:    stringValue(v, idx, "import_flag"),
-			Remark:        stringValue(v, idx, "remark"),
-			Price:         stringValue(v, idx, "price"),
-			SpareLevel:    stringValue(v, idx, "spare_level"),
-			ActiveFlag:    stringValue(v, idx, "active_flag"),
-			AlternateNo:   stringValue(v, idx, "alternate_no"),
-			RelatedPart:   stringValue(v, idx, "related_part"),
-			Status:        stringValue(v, idx, "status"),
-			ExtraJSON:     stringValue(v, idx, "extra_json"),
-			SourceFile:    stringValue(v, idx, "source_file"),
-			SourceSheet:   stringValue(v, idx, "source_sheet"),
-			SourceRow:     intValue(v, idx, "source_row"),
-		}
-		part.Discontinued = strings.Contains(part.ExtraJSON, `"discontinued":true`)
-		hits = append(hits, &existingImport{
-			id:     intValue(v, idx, "id"),
-			origin: stringValue(v, idx, "origin"),
-			p:      part,
 		})
-	}
-	return hits, nil
-}
-
-// importedPartEqual compares every column the sync writes, so a change to
-// just a certification, machine range or note is not overlooked.
-func importedPartEqual(old, fresh *Part) bool {
-	return normalizeSourceStem(old.SourceFile) == normalizeSourceStem(fresh.SourceFile) &&
-		old.BHSNo == fresh.BHSNo &&
-		old.DescriptionCN == fresh.DescriptionCN &&
-		old.DescriptionEN == fresh.DescriptionEN &&
-		old.Spec == fresh.Spec &&
-		old.Manufacturer == fresh.Manufacturer &&
-		old.OrderNo == fresh.OrderNo &&
-		old.Category == fresh.Category &&
-		old.Subcategory == fresh.Subcategory &&
-		old.Unit == fresh.Unit &&
-		old.Dispo == fresh.Dispo &&
-		old.Cert == fresh.Cert &&
-		old.Machine == fresh.Machine &&
-		old.ImportFlag == fresh.ImportFlag &&
-		old.Remark == fresh.Remark &&
-		old.Price == fresh.Price &&
-		old.SpareLevel == fresh.SpareLevel &&
-		old.ActiveFlag == fresh.ActiveFlag &&
-		old.AlternateNo == fresh.AlternateNo &&
-		old.RelatedPart == fresh.RelatedPart &&
-		old.Status == fresh.Status &&
-		old.Discontinued == fresh.Discontinued &&
-		old.SourceSheet == fresh.SourceSheet
-}
-
-func partDiff(old, fresh *Part) string {
-	var b strings.Builder
-	add := func(name, a, c string) {
-		if a != c {
-			fmt.Fprintf(&b, "%s[%q->%q] ", name, a, c)
-		}
-	}
-	add("file", old.SourceFile, fresh.SourceFile)
-	add("bhs", old.BHSNo, fresh.BHSNo)
-	add("cn", old.DescriptionCN, fresh.DescriptionCN)
-	add("en", old.DescriptionEN, fresh.DescriptionEN)
-	add("spec", old.Spec, fresh.Spec)
-	add("mfr", old.Manufacturer, fresh.Manufacturer)
-	add("order", old.OrderNo, fresh.OrderNo)
-	add("cat", old.Category, fresh.Category)
-	add("sub", old.Subcategory, fresh.Subcategory)
-	add("unit", old.Unit, fresh.Unit)
-	add("dispo", old.Dispo, fresh.Dispo)
-	add("cert", old.Cert, fresh.Cert)
-	add("machine", old.Machine, fresh.Machine)
-	add("import", old.ImportFlag, fresh.ImportFlag)
-	add("remark", old.Remark, fresh.Remark)
-	add("price", old.Price, fresh.Price)
-	add("spare", old.SpareLevel, fresh.SpareLevel)
-	add("active", old.ActiveFlag, fresh.ActiveFlag)
-	add("alt", old.AlternateNo, fresh.AlternateNo)
-	add("rel", old.RelatedPart, fresh.RelatedPart)
-	add("status", old.Status, fresh.Status)
-	if old.Discontinued != fresh.Discontinued {
-		fmt.Fprintf(&b, "disc[%v->%v] ", old.Discontinued, fresh.Discontinued)
-	}
-	return b.String()
-}
-
-// discontinuedExtra keeps the extra_json column's other keys while recording
-// whether this row is marked as disused in the original table.
-func discontinuedExtra(discontinued bool) string {
-	if discontinued {
-		return `{"discontinued":true}`
-	}
-	return "{}"
-}
-
-func importedPartEqualExceptSheet(old, fresh *Part) bool {
-	return normalizeSourceStem(old.SourceFile) == normalizeSourceStem(fresh.SourceFile) &&
-		old.BHSNo == fresh.BHSNo &&
-		old.DescriptionCN == fresh.DescriptionCN &&
-		old.DescriptionEN == fresh.DescriptionEN &&
-		old.Spec == fresh.Spec &&
-		old.Manufacturer == fresh.Manufacturer &&
-		old.OrderNo == fresh.OrderNo &&
-		old.Category == fresh.Category &&
-		old.Subcategory == fresh.Subcategory &&
-		old.Unit == fresh.Unit &&
-		old.Dispo == fresh.Dispo &&
-		old.Cert == fresh.Cert &&
-		old.Machine == fresh.Machine &&
-		old.ImportFlag == fresh.ImportFlag &&
-		old.Remark == fresh.Remark &&
-		old.Price == fresh.Price &&
-		old.SpareLevel == fresh.SpareLevel &&
-		old.ActiveFlag == fresh.ActiveFlag &&
-		old.AlternateNo == fresh.AlternateNo &&
-		old.RelatedPart == fresh.RelatedPart &&
-		old.Status == fresh.Status &&
-		old.Discontinued == fresh.Discontinued
-}
-
-func updateImportedPart(ctx context.Context, store *Store, id int64, p *Part, now string) error {
-	extra := discontinuedExtra(p.Discontinued)
-	_, err := store.db.Execute(ctx, `
-		UPDATE parts SET
-			bhs_no = ?, description_cn = ?, description_en = ?, spec = ?,
-			manufacturer = ?, order_no = ?, category = ?, subcategory = ?,
-			unit = ?, dispo = ?, cert = ?, machine = ?, import_flag = ?,
-			remark = ?, price = ?, spare_level = ?, active_flag = ?,
-			alternate_no = ?, related_part = ?, status = ?, search_text = ?, extra_json = ?,
-			source_file = ?, source_sheet = ?, source_row = ?, updated_at = ?
-		WHERE id = ?
-	`,
-		p.BHSNo, p.DescriptionCN, p.DescriptionEN, p.Spec,
-		p.Manufacturer, p.OrderNo, p.Category, p.Subcategory,
-		p.Unit, p.Dispo, p.Cert, p.Machine, p.ImportFlag,
-		p.Remark, p.Price, p.SpareLevel, p.ActiveFlag,
-		p.AlternateNo, p.RelatedPart, p.Status, p.SearchText, extra,
-		p.SourceFile, p.SourceSheet, p.SourceRow, now, id,
-	)
-	return err
-}
-
-func insertImportedPart(ctx context.Context, store *Store, p *Part, now string) error {
-	extra := discontinuedExtra(p.Discontinued)
-	_, err := store.db.Execute(ctx, `
-		INSERT INTO parts (
-			bhs_no, description_cn, description_en, spec, manufacturer,
-			order_no, category, subcategory, unit, dispo, cert, machine,
-			import_flag, remark, price, spare_level, active_flag,
-			alternate_no, related_part, status, origin, search_text, extra_json, source_file,
-			source_sheet, source_row, created_at, updated_at
-		) VALUES (
-			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-		)
-	`,
-		p.BHSNo, p.DescriptionCN, p.DescriptionEN, p.Spec, p.Manufacturer,
-		p.OrderNo, p.Category, p.Subcategory, p.Unit, p.Dispo, p.Cert, p.Machine,
-		p.ImportFlag, p.Remark, p.Price, p.SpareLevel, p.ActiveFlag,
-		p.AlternateNo, p.RelatedPart, p.Status, "import", p.SearchText, extra, p.SourceFile,
-		p.SourceSheet, p.SourceRow, now, now,
-	)
-	return err
+	}()
 }

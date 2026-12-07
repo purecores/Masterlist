@@ -2,678 +2,1316 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *app) view(c *ui.Context) {
-	uiFontScale = clampFontScale(a.cfg.FontScale)
-	pal := a.theme()
-	c.SetTheme(setupTheme(c.Theme(), a.lightTheme))
-	if a.loading {
-		a.loadingView(c, pal)
-		return
-	}
-	if a.loadErr != "" {
-		a.errorView(c, pal)
-		return
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyF) {
-		a.searchHandle.Focus(c)
-	}
-	ui.Row(c).Fill().Background(pal.AppBg).
-		AlignItems(ui.Stretch).Children(func() {
-		a.sidebar(c, pal)
-		a.content(c, pal)
-	})
-	ui.Modal(c, &a.formOpen, func() { a.form(c, pal) })
-	ui.Modal(c, &a.datasheetModalOpen, func() { a.settingsModal(c, pal) })
-	ui.Modal(c, &a.syncModalOpen, func() { a.syncModal(c, pal) })
-	ui.Modal(c, &a.fileListOpen, func() { a.fileListModal(c, pal) })
-	if a.pendingToast != "" {
-		msg := a.pendingToast
-		a.pendingToast = ""
-		c.Toast(msg)
-	}
+func stBorder(w float32, c s.Color) s.Attr { return s.Of(s.BorderWidth(w), s.BorderColor(c)) }
+func stSize(w, h float32) s.Attr           { return s.Of(s.Width(w), s.Height(h)) }
+
+var (
+	stCenter    = s.Of(s.Align(s.Center), s.Justify(s.Center))
+	stFill      = s.Of(s.Width(s.Fill), s.Height(s.Fill))
+	stFillH     = s.Height(s.Fill)
+	stModalCard = s.Of(s.Padding(20, 24), s.Gap(14), s.Radius(10), s.Background(cMainBg), stBorder(1, cBorderStrong), s.Shadow(s.BoxShadow{Y: 24, Blur: 64, Color: cModalShadow}))
+	stIconBtn   = s.Of(stSize(28, 28), s.Radius(6), stCenter, s.TextColor(cTextMuted), s.Hover(s.Background(cSurfaceHover), s.TextColor(cText)))
+	stQuietBtn  = s.Of(s.Height(30), s.Padding(0, 8), s.Gap(6), s.Radius(6), s.Align(s.Center), s.TextColor(cTextMuted), s.Hover(s.Background(cSurfaceHover), s.TextColor(cText)))
+	stLink      = s.Of(s.Height(22), s.Padding(0, 3), s.Radius(4), s.Align(s.Center), s.TextColor(cAccent), s.Hover(s.TextColor(cAccentHover)))
+	stSecLabel  = s.Of(s.FontSize(11.5), s.FontWeight(600), s.TextColor(cTextMuted), s.SingleLine(true))
+	stMeta      = s.Of(s.FontSize(10), s.TextColor(cTextFaint), s.SingleLine(true))
+	stColHdr    = s.Of(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextFaint), s.SingleLine(true))
+	stRowBase   = s.Of(s.Height(38), s.Padding(0, 20), s.Gap(8), s.Align(s.Center))
+	stDiv       = s.Rule{Width: 1, Color: cBorderSubtle}
+	stTitle     = s.Of(s.FontSize(17), s.FontWeight(600), s.TextColor(cText))
+	stSub       = s.Of(s.FontSize(11.5), s.TextColor(cTextMuted))
+	stErrBox    = s.Of(s.FontSize(11), s.TextColor(cDangerText), s.Padding(5, 8), s.Radius(4), s.Background(cDangerBg))
+	stSetTitle  = s.Of(s.FontSize(12), s.FontWeight(600), s.TextColor(cText))
+	stSetDesc   = s.Of(s.FontSize(10.5), s.TextColor(cTextMuted), s.Wrap(true))
+)
+
+var resultColumns = []struct {
+	label string
+	mode  SortMode
+	width float32
+}{
+	{"零件号", SortBHS, 98}, {"元件名称", SortName, 0}, {"型号 / 规格", SortSpec, 122},
+	{"品牌 / 供应商", SortManufacturer, 82}, {"工作表", SortSourceOrder, 92}, {"手册", "", 48}, {"状态", "", 56},
 }
 
-func (a *app) loadingView(c *ui.Context, pal *Palette) {
-	bar := c.TitleBar()
-	ui.Column(c).Fill().Background(pal.AppBg).
-		Padding(max(bar.Height-16, 16), 0, 0, 0).DragWindow().Children(func() {
-		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
-			ui.Spinner(c)
-			ui.Text(c, "正在打开器件库").FontSize(sf(16)).FontWeight(600).TextColor(pal.Text)
-			ui.Text(c, "读取原表结构与器件记录").
-				FontSize(sf(11.5)).TextColor(pal.TextMuted)
-		})
-	})
-}
+func hrow(fn func(), st ...s.Attr) ui.Element { return ui.Row().Style(st...).Children(fn) }
+func vcol(fn func(), st ...s.Attr) ui.Element { return ui.Column().Style(st...).Children(fn) }
+func btn(label string, fn func(), h float32)  { ui.Button(label).OnClick(fn).Style(s.Height(h)) }
+func pbtn(label string, fn func(), h float32) { ui.PrimaryButton(label).OnClick(fn).Style(s.Height(h)) }
 
-func (a *app) errorView(c *ui.Context, pal *Palette) {
-	bar := c.TitleBar()
-	ui.Column(c).Fill().Background(pal.AppBg).
-		Padding(max(bar.Height-16, 16), 0, 0, 0).DragWindow().Children(func() {
-		ui.Column(c).Grow(1).Center().Gap(10).Padding(40).Children(func() {
-			if ic := icon("circle-alert"); ic != nil {
-				ui.Icon(c, ic).FontSize(sf(28)).TextColor(pal.Danger)
-			}
-			ui.Text(c, "无法打开器件库").FontSize(sf(17)).FontWeight(600).TextColor(pal.Text)
-			ui.Text(c, a.loadErr).FontSize(sf(12)).TextColor(pal.TextMuted).
-				MaxWidth(620).Wrap().TextAlign(ui.Center)
-			if a.dbPath != "" {
-				metaText(c, a.dbPath, pal)
-			}
-			if ui.PrimaryButton(c, "重试").Height(30).Margin(6, 0, 0, 0).Clicked() {
-				a.loadErr = ""
-				a.loading = true
-				go a.loadData(a.win)
-			}
-		})
-	})
-}
-
-func (a *app) sidebar(c *ui.Context, pal *Palette) {
-	bar := c.TitleBar()
-	topPadding := max(bar.Height, 20) + 2
-	ui.Column(c).Width(228).Shrink(0).FillHeight().
-		Background(pal.SidebarBg).
-		BorderWidth(0, 1, 0, 0).BorderColor(pal.Border).
-		Padding(topPadding, 12, 10, 12).Gap(2).DragWindow().Children(func() {
-		a.sidebarHeader(c, pal)
-		ui.Row(c).Height(8).Invisible()
-
-		a.allSourcesItem(c, pal)
-
-		ui.Row(c).Padding(2, 6, 10, 8).Margin(6, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "原表目录").FontSize(sf(10.5)).FontWeight(600).TextColor(pal.TextMuted)
-			ui.Spacer(c)
-			ui.Textf(c, "%d 份", len(a.books)).FontSize(sf(10)).FontFeatures("tnum").
-				TextColor(pal.TextFaint).SingleLine()
-		})
-
-		ui.Scroll(c).Grow(1).Gap(1).Children(func() {
-			for i := range a.books {
-				a.renderSidebarItem(c, i, pal)
-			}
-		})
-
-		ui.Divider(c).Background(pal.BorderSubtle).Margin(6, 4)
-		a.sidebarFooter(c, pal)
-	})
-}
-
-func (a *app) sidebarHeader(c *ui.Context, pal *Palette) {
-	ui.Column(c).Gap(10).Children(func() {
-		ui.Row(c).Height(sf(34)).Padding(0, 2).Gap(10).AlignItems(ui.Center).Children(func() {
-			if appIconSource != nil {
-				ui.Image(c, appIconSource).Size(sf(26), sf(26)).Radius(uiRadius)
-			} else {
-				ui.Box(c).Size(sf(26), sf(26)).Center().Radius(uiRadius).Background(pal.Accent).Children(func() {
-					ui.Text(c, "ML").FontSize(sf(9.5)).Bold().TextColor(pal.AccentText)
-				})
-			}
-			ui.Text(c, "电气柜元件库").FontSize(sf(14.5)).FontWeight(600).
-				LetterSpacing(-0.2).TextColor(pal.Text).SingleLine()
-		})
-		ui.Divider(c).Background(pal.BorderSubtle)
-	})
-}
-
-// navItem is one line of the sheet's table of contents. The workbooks are a
-// real sequence, so each carries its ordinal in the drawing's margin; the
-// chosen one takes a solid rule and the blueprint blue. Nothing shifts on
-// hover.
-func (a *app) navItem(c *ui.Context, pal *Palette, key string, selected bool, ordinal, label string, count int) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Height(sf(30)).Padding(0, 10, 0, 8).Gap(9).
-		Radius(uiRadius).AlignItems(ui.Center).Label(label)
-	if selected {
-		b.Background(pal.AccentCyanBg)
-	} else if b.Hovered() {
-		b.Background(pal.SurfaceHover)
-	}
-	b.Children(func() {
-		rule := pal.Border
-		ordinalColor := pal.TextFaint
-		textColor := pal.TextMuted
-		countColor := pal.TextFaint
-		if selected {
-			rule = pal.Accent
-			ordinalColor = pal.Accent
-			textColor = pal.Text
-			countColor = pal.TextMuted
-		}
-		ui.Box(c).Width(2).Height(sf(14)).Background(rule)
-		ui.Text(c, ordinal).FontSize(sf(10)).FontFeatures("tnum").
-			TextColor(ordinalColor).Width(sf(20)).Shrink(0).SingleLine()
-		ui.Text(c, label).FontSize(sf(12)).FontWeight(500).
-			TextColor(textColor).Grow(1).SingleLine()
-		ui.Textf(c, "%s", formatInt(count)).FontSize(sf(10)).FontFeatures("tnum").
-			TextColor(countColor).SingleLine()
-	})
-	return b
-}
-
-func (a *app) allSourcesItem(c *ui.Context, pal *Palette) {
-	b := a.navItem(c, pal, "nav:all", a.workbookSel == -1, "00", "全部器件", a.summary.Total)
-	if b.Clicked() {
-		a.workbookSel = -1
-		a.sheetSel = -1
-		a.refreshResults(0)
-	}
-}
-
-func (a *app) renderSidebarItem(c *ui.Context, index int, pal *Palette) {
-	book := &a.books[index]
-	b := a.navItem(c, pal, "source:"+book.SourceFile, a.workbookSel == index,
-		fmt.Sprintf("%02d", index+1), originalTableName(book.SourceFile), book.Count)
-	if b.Clicked() {
-		a.workbookSel = index
-		a.sheetSel = -1
-		a.refreshResults(0)
-	}
-}
-
-func (a *app) sidebarFooter(c *ui.Context, pal *Palette) {
-	ui.Column(c).Padding(2, 8, 2, 10).Gap(4).Children(func() {
-		ui.Textf(c, "%d 份原表 · %d 个工作表", a.summary.Files, a.summary.Sheets).
-			FontSize(sf(10)).FontFeatures("tnum").TextColor(pal.TextFaint).SingleLine()
-		ui.Text(c, "上次同步 "+valueOr(formatImportedAt(a.summary.ImportDate), "—")).
-			FontSize(sf(10)).FontFeatures("tnum").TextColor(pal.TextFaint).SingleLine()
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Margin(4, 0, 0, 0).Children(func() {
-			if syncBtn := accentLink(c, "footer-sync", "同步原表", pal); syncBtn.Clicked() {
-				a.triggerSync(c, false)
-			}
-			if libBtn := accentLink(c, "footer-library", "手册文件", pal); libBtn.Clicked() {
-				a.openFileList()
-			}
-		})
-	})
-}
-
-func (a *app) content(c *ui.Context, pal *Palette) {
-	ui.Column(c).Grow(1).MinWidth(0).Background(pal.MainBg).Children(func() {
-		a.pageHeader(c, pal)
-		a.scopeStrip(c, pal)
-		ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-			a.catalogBody(c, pal)
-			// The detail pane is permanent by default: it keeps its place
-			// with a placeholder while nothing is selected, instead of the
-			// table jumping wider when a row is chosen.
-			if a.detailVisible() {
-				a.detailPanel(c, pal)
-			}
-		})
-		a.statusBar(c, pal)
-	})
-}
-
-// pageHeader holds identity on the left and one row of actions on the right.
-// The search field sits first on the right, because it is what people reach
-// for most; the primary action closes the row.
-func (a *app) pageHeader(c *ui.Context, pal *Palette) {
-	bar := c.TitleBar()
-	topPadding := max(bar.Height-30, 10)
-	// Keep clear of the Windows window controls at the top right corner.
-	rightPadding := max(bar.Right+16, 148)
-
-	ui.Row(c).Height(58).Padding(topPadding, rightPadding, 0, 20).Gap(10).
-		AlignItems(ui.Center).Background(pal.MainBg).
-		BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).
-		DragWindow().Children(func() {
-		ui.Column(c).Shrink(0).Gap(1).Justify(ui.Center).Children(func() {
-			title := a.scopeTitle()
-			ui.Text(c, title).FontSize(sf(17)).FontWeight(600).
-				TextColor(pal.Text).SingleLine().Shrink(0).Selectable()
-			ui.Text(c, a.scopeBreadcrumb()).FontSize(sf(10.5)).
-				TextColor(pal.TextFaint).SingleLine().Selectable()
-		})
-
-		ui.Spacer(c)
-
-		if ui.SearchField(c, &a.query).Label("搜索器件").
-			Placeholder(a.searchPlaceholder()).Width(210).
-			Bind(&a.searchHandle).
-			Changed() {
-			a.refreshResults(0)
-			a.detailScroll.Y = 0
-		}
-
-		a.filterMenu(c, pal)
-		a.sortMenu(c, pal)
-
-		ui.Box(c).Width(1).Height(20).Background(pal.BorderSubtle).Shrink(0)
-
-		themeIcon, themeTip := a.themeButton()
-		if themeBtn := iconButton(c, themeIcon, themeTip, pal); themeBtn.Clicked() {
-			a.toggleTheme(c)
-		}
-
-		infoBtn := iconButton(c, "columns-3", "详情栏", pal)
-		if a.detailVisible() {
-			infoBtn.Background(pal.AccentCyanBg)
-		}
-		if infoBtn.Clicked() {
-			a.inspectorOpen = !a.inspectorOpen
-			a.cfg.DetailPinned = a.inspectorOpen
-			_ = saveConfig(a.exeDir, a.cfg)
-		}
-
-		if setBtn := iconButton(c, "settings", "目录与设置", pal); setBtn.Clicked() {
-			a.openDatasheetSettings()
-		}
-
-		if add := ui.PrimaryButton(c, "+ 新增器件").Height(30); add.Clicked() {
-			a.openAdd()
+func iconBtn(name, label string, onClick func()) {
+	ui.ButtonBase().Label(label).Tooltip(label).OnClick(onClick).Style(stIconBtn).Children(func() {
+		if ic := icon(name); ic != nil {
+			ui.Icon(ic).Style(s.FontSize(14))
 		}
 	})
 }
 
-// originalTableName is the label the sidebar uses for a source workbook: the
-// original file's own name, without the shared prefix and extension, so
-// "Master E-list_Cable&Wire.xlsx" reads "Cable&Wire".
-func originalTableName(file string) string {
-	base := filepath.Base(file)
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	const prefix = "master e-list_"
-	if len(stem) >= len(prefix) && strings.EqualFold(stem[:len(prefix)], prefix) {
-		stem = stem[len(prefix):]
-	}
-	return stem
-}
-
-// scopeTitle names the current view in one line: the sheet when one is
-// selected, otherwise the workbook, otherwise the whole library.
-func (a *app) scopeTitle() string {
-	if sheet := a.selectedSheet(); sheet != "" {
-		return sheet
-	}
-	if book := a.selectedBook(); book != nil {
-		return originalTableName(book.SourceFile)
-	}
-	return "全部器件"
-}
-
-// scopeBreadcrumb tells where the view sits and how much it holds:
-// "附件 · 1,225 件" or "附件 / cable duct · 32 件".
-func (a *app) scopeBreadcrumb() string {
-	count := formatInt(len(a.results)) + " 件"
-	if book := a.selectedBook(); book != nil {
-		trail := originalTableName(book.SourceFile)
-		if sheet := a.selectedSheet(); sheet != "" {
-			trail += " / " + sheet
-		}
-		return trail + " · " + count
-	}
-	return "共 " + count + "，来自 " + formatInt(len(a.books)) + " 份原表"
-}
-
-func (a *app) searchPlaceholder() string {
-	if sheet := a.selectedSheet(); sheet != "" {
-		return "在当前工作表中搜索"
-	}
-	if book := a.selectedBook(); book != nil {
-		return "在 " + originalTableName(book.SourceFile) + " 中搜索"
-	}
-	return "搜索零件号、型号、订货号..."
-}
-
-// scopeStrip answers one question: what am I looking at? A sheet selector
-// when a workbook is open, and the active filters when any are on. It never
-// draws a scroll bar over its own content.
-func (a *app) scopeStrip(c *ui.Context, pal *Palette) {
-	book := a.selectedBook()
-	if book == nil && !a.filterActive() {
-		return
-	}
-	ui.Row(c).Height(sf(38)).Padding(0, 20).AlignItems(ui.Center).Gap(8).
-		BorderWidth(0, 0, 1, 0).BorderColor(pal.BorderSubtle).
-		Background(pal.AppBg).Children(func() {
-		if book != nil {
-			a.ensureSheetChoice(book)
-			ui.Text(c, "工作表").FontSize(sf(10.5)).FontWeight(600).
-				TextColor(pal.TextMuted).Shrink(0)
-			prev := iconButton(c, "chevron-left", "上一个工作表", pal)
-			if prev.Clicked() {
-				a.stepSheet(-1)
-			}
-			if ui.Combobox(c, &a.sheetChoice, a.sheetChoices).
-				Label("工作表").Width(250).Changed() {
-				a.chooseSheet(a.sheetChoice)
-			}
-			next := iconButton(c, "chevron-right", "下一个工作表", pal)
-			if next.Clicked() {
-				a.stepSheet(1)
-			}
-			ui.Text(c, a.sheetSummary(book)).FontSize(sf(10.5)).TextColor(pal.TextFaint).SingleLine()
-		}
-		ui.Spacer(c)
-		a.activeFilterChipsRow(c, pal)
+func accentLink(label string, onClick func()) {
+	ui.ButtonBase().Label(label).Tooltip(label).OnClick(onClick).Style(stLink).Children(func() {
+		ui.Text(label).Style(s.FontSize(11), s.FontWeight(500), s.SingleLine(true))
 	})
 }
 
-// sheetOptions builds the labels of the sheet selector: the whole workbook
-// first, then every worksheet with its part count.
-func (a *app) sheetOptions(book *WorkbookInfo) []string {
-	out := make([]string, 0, len(book.Sheets)+1)
-	out = append(out, fmt.Sprintf("全部工作表 (%s 件)", formatInt(book.Count)))
-	for _, sheet := range book.Sheets {
-		out = append(out, fmt.Sprintf("%s (%s 件)", sheet.Name, formatInt(sheet.Count)))
+func statusDot(status string) {
+	dot, txt, name := cSuccess, cSuccessText, "有效"
+	if status == "inactive" {
+		dot, txt, name = cTextFaint, cTextMuted, "停用"
+	} else if status == "obsolete" {
+		dot, txt, name = cWarning, cWarningText, "历史"
 	}
-	return out
+	hrow(func() {
+		ui.Box().Style(stSize(5, 5), s.Radius(2.5), s.Background(dot))
+		ui.Text(name).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(txt), s.SingleLine(true))
+	}, s.Height(20), s.Gap(6), s.Align(s.Center))
 }
 
-// ensureSheetChoice keeps the selector showing the current sheet, also after
-// the workbook was switched or the data reloaded.
-func (a *app) ensureSheetChoice(book *WorkbookInfo) {
-	if a.sheetChoiceFor == book.SourceFile && a.sheetChoices != nil &&
-		slices.Index(a.sheetChoices, a.sheetChoice) == a.sheetSel+1 {
-		return
-	}
-	a.sheetChoices = a.sheetOptions(book)
-	a.sheetChoiceFor = book.SourceFile
-	if a.sheetSel >= -1 && a.sheetSel < len(book.Sheets) {
-		a.sheetChoice = a.sheetChoices[a.sheetSel+1]
-	} else {
-		a.sheetChoice = a.sheetChoices[0]
-	}
-}
-
-func (a *app) chooseSheet(label string) {
-	book := a.selectedBook()
-	if book == nil {
-		return
-	}
-	index := slices.Index(a.sheetChoices, label)
-	if index < 0 {
-		return
-	}
-	a.sheetSel = index - 1
-	a.ensureSheetChoice(book)
-	a.refreshResults(0)
-	a.detailScroll.Y = 0
-}
-
-func (a *app) stepSheet(delta int) {
-	book := a.selectedBook()
-	if book == nil || len(book.Sheets) == 0 {
-		return
-	}
-	next := a.sheetSel + delta
-	if next < -1 {
-		next = len(book.Sheets) - 1
-	}
-	if next >= len(book.Sheets) {
-		next = -1
-	}
-	a.sheetSel = next
-	a.ensureSheetChoice(book)
-	a.refreshResults(0)
-	a.detailScroll.Y = 0
-}
-
-func (a *app) sheetSummary(book *WorkbookInfo) string {
-	sheet := a.selectedSheet()
-	if sheet == "" {
-		return fmt.Sprintf("显示全部 %s 件器件", formatInt(book.Count))
-	}
-	count := 0
-	for _, s := range book.Sheets {
-		if s.Name == sheet {
-			count = s.Count
-			break
-		}
-	}
-	return fmt.Sprintf("当前工作表 %s · %s 件", sheet, formatInt(count))
-}
-
-func (a *app) catalogBody(c *ui.Context, pal *Palette) {
-	ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-		if len(a.results) == 0 {
-			a.emptyResults(c, pal)
-			return
-		}
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			head := a.tableHeader(c, pal)
-			list := a.renderResultList(c, pal)
-			head.ScrollWith(list)
-		})
-	})
-}
-
-// setSort switches the ordering, keeping the list scrolled at its start.
-// The app remembers it, so the next launch starts the same way.
-func (a *app) setSort(label string) {
-	a.sortLabel = label
-	a.cfg.SortMode = sortModeFromLabel(label)
-	a.cfg.SortDesc = a.sortDesc
-	_ = saveConfig(a.exeDir, a.cfg)
-	a.refreshResults(0)
-}
-
-func (a *app) setSortDesc(desc bool) {
-	a.sortDesc = desc
-	a.cfg.SortDesc = desc
-	_ = saveConfig(a.exeDir, a.cfg)
-	a.refreshResults(0)
-}
-
-// toolMenuButton is the shared shape of the toolbar menus: an optional glyph,
-// the current value, and a chevron. It looks like a control, not a card.
-func (a *app) toolMenuButton(c *ui.Context, key, iconName, label string, active bool, pal *Palette) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Height(30).Padding(0, 9).Gap(6).
-		Radius(6).AlignItems(ui.Center).Label(label).Tooltip(label)
-	b.Border(1, pal.Border).Background(pal.Surface)
-	if active {
-		b.Border(1, pal.Accent).Background(pal.AccentCyanBg)
-	}
-	if b.Hovered() {
-		b.Background(pal.SurfaceHover)
-	}
-	b.Children(func() {
-		color := pal.TextMuted
-		textColor := pal.Text
-		if active {
-			color = pal.Accent
-			textColor = pal.Accent
-		}
+func emptyState(iconName, title, detail string) {
+	vcol(func() {
 		if ic := icon(iconName); ic != nil {
-			ui.Icon(c, ic).FontSize(sf(12)).TextColor(color)
+			ui.Icon(ic).Style(s.FontSize(26), s.TextColor(cTextFaint), s.Margin(0, 0, 2, 0))
 		}
-		ui.Text(c, label).FontSize(sf(11.5)).FontWeight(500).TextColor(textColor).SingleLine()
-		if ic := icon("chevron-down"); ic != nil {
-			ui.Icon(c, ic).FontSize(sf(10)).TextColor(pal.TextFaint)
-		}
-	})
-	return b
+		ui.Text(title).Style(s.FontSize(14.5), s.FontWeight(600), s.TextColor(cText), s.TextAlign(s.Center))
+		ui.Text(detail).Style(stSub, s.TextAlign(s.Center), s.MaxWidth(420), s.LineHeight(1.5), s.Wrap(true))
+	}, s.Grow(1), stCenter, s.Gap(8), s.Padding(40))
 }
 
-func (a *app) sortMenu(c *ui.Context, pal *Palette) {
-	label := a.sortLabel
-	if a.sortDesc {
-		label += " ↓"
-	} else {
-		label += " ↑"
+func modalHeader(titleFn func() string, subtitle string, onClose func()) {
+	hrow(func() {
+		vcol(func() {
+			ui.Text(titleFn).Style(stTitle)
+			ui.Text(subtitle).Selectable().Style(stSub)
+		}, s.Gap(2), s.Grow(1))
+		iconBtn("x", "关闭", onClose)
+	}, s.Align(s.Center))
+}
+
+func (a *app) view() {
+	c := ui.Current()
+	a.uiCtx = c
+	c.SetThemes(themeLight, themeDark)
+	ui.Effect(func() {
+		if a.lightThemeSig.Get() {
+			c.SetTheme(themeLight)
+		} else {
+			c.SetTheme(themeDark)
+		}
+	})
+	ui.Effect(func() { c.SetZoom(float32(clampFontScale(a.fontScaleSig.Get()))) })
+	ui.Shortcut(ui.Cmd, ui.KeyF, func() {
+		if a.searchEl.Valid() {
+			a.searchEl.Focus()
+		}
+	})
+	ui.Show(a.loadingSig.Get, a.loadingView, func() {
+		ui.Show(func() bool { return a.loadErrSig.Get() != "" }, a.errorView, a.mainShell)
+	})
+	ui.Dialog(a.formOpenSig, a.formDialog)
+	ui.Dialog(a.settingsOpenSig, a.settingsDialog)
+	ui.Dialog(a.syncOpenSig, a.syncDialog)
+	ui.Dialog(a.fileListOpenSig, a.fileListDialog)
+}
+
+func (a *app) loadingView() {
+	c := ui.Current()
+	ui.Column().DragWindow().Style(stFill, s.Background(cAppBg), s.PaddingTop(func() float32 { return max(c.TitleBar().Get().Height-16, 16) })).Children(func() {
+		vcol(func() {
+			ui.Spinner()
+			ui.Text("正在打开器件库").Style(s.FontSize(16), s.FontWeight(600), s.TextColor(cText))
+			ui.Text("读取原表结构与器件记录").Style(stSub)
+		}, s.Grow(1), stCenter, s.Gap(10))
+	})
+}
+
+func (a *app) errorView() {
+	c := ui.Current()
+	ui.Column().DragWindow().Style(stFill, s.Background(cAppBg), s.PaddingTop(func() float32 { return max(c.TitleBar().Get().Height-16, 16) })).Children(func() {
+		vcol(func() {
+			if ic := icon("circle-alert"); ic != nil {
+				ui.Icon(ic).Style(s.FontSize(28), s.TextColor(cDanger))
+			}
+			ui.Text("无法打开器件库").Style(stTitle)
+			ui.Text(a.loadErrSig).Style(s.FontSize(12), s.TextColor(cTextMuted), s.MaxWidth(620), s.Wrap(true), s.TextAlign(s.Center))
+			if a.dbPath != "" {
+				ui.Text(a.dbPath).Style(stMeta)
+			}
+			ui.PrimaryButton("重试").OnClick(func() { a.loadErrSig.Set(""); a.loading = true; a.loadingSig.Set(true); go a.loadData(a.win) }).Style(s.Height(30), s.Margin(6, 0, 0, 0))
+		}, s.Grow(1), stCenter, s.Gap(10), s.Padding(40))
+	})
+}
+
+func (a *app) mainShell() {
+	hrow(func() {
+		a.sidebar()
+		vcol(func() {
+			a.pageHeader()
+			a.scopeStrip()
+			hrow(func() {
+				a.catalogBody()
+				ui.Show(func() bool { return a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() > 0) }, a.detailPanel)
+			}, s.Grow(1), s.MinHeight(0), s.Align(s.Stretch))
+			a.statusBar()
+		}, s.Grow(1), s.MinWidth(0), s.Background(cMainBg))
+	}, stFill, s.Background(cAppBg), s.Align(s.Stretch))
+}
+
+func (a *app) sidebar() {
+	c := ui.Current()
+	ui.Column().DragWindow().Style(
+		s.Width(228), s.NoShrink(true), stFillH, s.Background(cSidebarBg),
+		s.BorderWidth(0, 1, 0, 0), s.BorderColor(cBorder), s.Padding(0, 12, 10, 12),
+		s.PaddingTop(func() float32 { return max(c.TitleBar().Get().Height, 20) + 2 }), s.Gap(2),
+	).Children(func() {
+		vcol(func() {
+			hrow(func() {
+				if appIconBitmap != nil {
+					ui.Image(appIconBitmap).Style(stSize(26, 26), s.Radius(uiRadius))
+				} else {
+					ui.Box().Style(stSize(26, 26), stCenter, s.Radius(uiRadius), s.Background(cAccent)).Children(func() {
+						ui.Text("ML").Style(s.FontSize(9.5), s.FontWeight(700), s.TextColor(cAccentText))
+					})
+				}
+				ui.Text("电气柜元件库").Style(s.FontSize(14.5), s.FontWeight(600), s.LetterSpacing(-0.2), s.TextColor(cText), s.SingleLine(true))
+			}, s.Height(34), s.Padding(0, 2), s.Gap(10), s.Align(s.Center))
+			ui.Divider().Style(s.Background(cBorderSubtle))
+		}, s.Gap(10))
+		ui.Box().Style(s.Height(8))
+		a.navItem("00", "全部器件", func() int { return a.summarySig.Get().Total }, func() bool { return a.workbookSelSig.Get() == -1 }, func() { a.selectWorkbook(-1) })
+		hrow(func() {
+			ui.Text("原表目录").Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextMuted))
+			ui.Spacer()
+			ui.Text(func() string { return fmt.Sprintf("%d 份", len(a.booksSig.Get())) }).Style(stMeta, s.FontFeatures("tnum"))
+		}, s.Padding(2, 6, 10, 8), s.Margin(6, 0, 0, 0), s.Align(s.Center))
+		ui.ScrollView().Style(s.Grow(1), s.Gap(1)).Children(func() {
+			ui.Dynamic(func() {
+				for i, b := range a.booksSig.Get() {
+					idx, book := i, b
+					a.navItem(fmt.Sprintf("%02d", idx+1), originalTableName(book.SourceFile),
+						func() int { return book.Count }, func() bool { return a.workbookSelSig.Get() == idx }, func() { a.selectWorkbook(idx) })
+				}
+			})
+		})
+		ui.Divider().Style(s.Background(cBorderSubtle), s.Margin(6, 4))
+		vcol(func() {
+			ui.Text(func() string {
+				sm := a.summarySig.Get()
+				return fmt.Sprintf("%d 份原表 · %d 个工作表", sm.Files, sm.Sheets)
+			}).Style(stMeta, s.FontFeatures("tnum"))
+			ui.Text(func() string {
+				return "上次同步 " + valueOr(formatImportedAt(a.summarySig.Get().ImportDate), "—")
+			}).Style(stMeta, s.FontFeatures("tnum"))
+			hrow(func() {
+				accentLink("同步原表", func() { a.triggerSync(false) })
+				accentLink("手册文件", a.openFileList)
+			}, s.Gap(14), s.Align(s.Center), s.Margin(4, 0, 0, 0))
+		}, s.Padding(2, 8, 2, 10), s.Gap(4))
+	})
+}
+
+func (a *app) navItem(ordinal, label string, countFn func() int, selFn func() bool, onClick func()) {
+	pick := func(x, y s.Color) func() s.Color {
+		return func() s.Color {
+			if selFn() {
+				return x
+			}
+			return y
+		}
 	}
-	b := a.toolMenuButton(c, "sort-menu", "arrow-up-down", label,
-		sortModeFromLabel(a.sortLabel) != SortSourceOrder, pal)
-	b.Menu(func(m *ui.Menu) {
-		for _, option := range sortModeOptions() {
-			if m.Item(option).Checked(a.sortLabel == option).Chosen() {
-				a.setSort(option)
+	ui.ButtonBase().Label(label).OnClick(onClick).Style(
+		s.Height(30), s.Padding(0, 10, 0, 8), s.Gap(9), s.Radius(uiRadius), s.Align(s.Center),
+		s.Background(pick(cAccentBg, s.Transparent)), s.Hover(s.Background(cSurfaceHover)),
+	).Children(func() {
+		ui.Box().Style(s.Width(2), s.Height(14), s.Background(pick(cAccent, cBorder)))
+		ui.Text(ordinal).Style(s.FontSize(10), s.FontFeatures("tnum"), s.Width(20), s.NoShrink(true), s.SingleLine(true), s.TextColor(pick(cAccent, cTextFaint)))
+		ui.Text(label).Style(s.FontSize(12), s.FontWeight(500), s.Grow(1), s.SingleLine(true), s.TextColor(pick(cText, cTextMuted)))
+		ui.Text(func() string { return formatInt(countFn()) }).Style(s.FontSize(10), s.FontFeatures("tnum"), s.SingleLine(true), s.TextColor(pick(cTextMuted, cTextFaint)))
+	})
+}
+
+func (a *app) pageHeader() {
+	c := ui.Current()
+	ui.Row().DragWindow().Style(
+		s.Height(58), s.Gap(10), s.Align(s.Center), s.Background(cMainBg), s.PaddingLeft(20),
+		s.PaddingTop(func() float32 { return max(c.TitleBar().Get().Height-30, 10) }),
+		s.PaddingRight(func() float32 { return max(c.TitleBar().Get().Right+16, 148) }),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(cBorder),
+	).Children(func() {
+		vcol(func() {
+			ui.Text(func() string {
+				_, _ = a.workbookSelSig.Get(), a.sheetSelSig.Get()
+				if sh := a.selectedSheet(); sh != "" {
+					return sh
+				}
+				if b := a.selectedBook(); b != nil {
+					return originalTableName(b.SourceFile)
+				}
+				return "全部器件"
+			}).Selectable().Style(stTitle, s.SingleLine(true), s.NoShrink(true))
+			ui.Text(func() string {
+				_, _ = a.workbookSelSig.Get(), a.sheetSelSig.Get()
+				cnt := formatInt(len(a.resultsSig.Get())) + " 件"
+				if b := a.selectedBook(); b != nil {
+					trail := originalTableName(b.SourceFile)
+					if sh := a.selectedSheet(); sh != "" {
+						trail += " / " + sh
+					}
+					return trail + " · " + cnt
+				}
+				return "共 " + cnt + "，来自 " + formatInt(len(a.booksSig.Get())) + " 份原表"
+			}).Selectable().Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.SingleLine(true))
+		}, s.NoShrink(true), s.Gap(1), s.Justify(s.Center))
+		ui.Spacer()
+		ui.SearchField(a.querySig).Placeholder("搜索零件号、型号、订货号...").Label("搜索器件").
+			OnChange(func() { a.query = a.querySig.Peek(); a.refreshResults(0); a.detailScroll.ScrollTo(0, 0) }).
+			Ref(&a.searchEl).Style(s.Width(210))
+		a.filterMenuBtn()
+		a.sortMenuBtn()
+		ui.Box().Style(s.Width(1), s.Height(20), s.Background(cBorderSubtle), s.NoShrink(true))
+
+		ui.ButtonBase().Label("切换外观").Tooltip(func() string {
+			_, _ = a.lightThemeSig.Get(), a.themeModeSig.Get()
+			_, tip := a.themeButton()
+			return tip
+		}).OnClick(a.toggleTheme).Style(stIconBtn).Children(func() {
+			ui.Dynamic(func() {
+				_, _ = a.lightThemeSig.Get(), a.themeModeSig.Get()
+				if name, _ := a.themeButton(); icon(name) != nil {
+					ui.Icon(icon(name)).Style(s.FontSize(14))
+				}
+			})
+		})
+		ui.ButtonBase().Label("详情栏").Tooltip("详情栏").OnClick(func() {
+			on := !a.inspectorOpen
+			a.inspectorOpen, a.cfg.DetailPinned = on, on
+			a.inspectorSig.Set(on)
+			a.detailPinnedSig.Set(on)
+			_ = saveConfig(a.exeDir, a.cfg)
+		}).Style(stIconBtn, s.Background(func() s.Color {
+			if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() > 0) {
+				return cAccentBg
+			}
+			return s.Transparent
+		})).Children(func() {
+			if ic := icon("columns-3"); ic != nil {
+				ui.Icon(ic).Style(s.FontSize(14))
+			}
+		})
+		iconBtn("settings", "目录与设置", a.openDatasheetSettings)
+		pbtn("+ 新增器件", a.openAdd, 30)
+	})
+}
+
+func (a *app) filterMenuBtn() {
+	activeCnt := func() int {
+		_ = a.filterVerSig.Get()
+		n := 0
+		for _, on := range []bool{a.filterStatus > 0, a.filterCategory != "", a.filterMfr != "", a.filterTypes > 0} {
+			if on {
+				n++
 			}
 		}
-		m.Separator()
-		if m.Item("升序").Checked(!a.sortDesc).Chosen() {
-			a.setSortDesc(false)
+		return n
+	}
+	toolMenuBtn("sliders-horizontal", func() string {
+		if n := activeCnt(); n > 0 {
+			return fmt.Sprintf("筛选 · %d", n)
 		}
-		if m.Item("降序").Checked(a.sortDesc).Chosen() {
-			a.setSortDesc(true)
-		}
-	})
-}
-
-// filterMenu is one menu for every list filter: status, category,
-// manufacturer and datasheet presence.
-func (a *app) filterMenu(c *ui.Context, pal *Palette) {
-	active := 0
-	if a.filterStatus > 0 {
-		active++
-	}
-	if a.filterCategory != "" {
-		active++
-	}
-	if a.filterMfr != "" {
-		active++
-	}
-	if a.filterTypes > 0 {
-		active++
-	}
-	label := "筛选"
-	if active > 0 {
-		label = fmt.Sprintf("筛选 · %d", active)
-	}
-	b := a.toolMenuButton(c, "filter-menu", "sliders-horizontal", label, active > 0, pal)
-	b.Menu(func(m *ui.Menu) {
+		return "筛选"
+	}, func() bool { return activeCnt() > 0 }, func(m *ui.Menu) {
 		m.Submenu("状态", func(sm *ui.Menu) {
-			for i, option := range filterStatusOptions {
-				if sm.Item(option).Checked(a.filterStatus == i).Chosen() {
-					a.filterStatus = i
-					a.refreshResults(0)
-				}
+			for i, opt := range filterStatusOptions {
+				idx := i
+				sm.Item(opt).Checked(a.filterStatus == idx).OnClick(func() { a.filterStatus = idx; a.refreshResults(0) })
 			}
 		})
 		m.Submenu("类别", func(sm *ui.Menu) {
-			if sm.Item("全部类别").Checked(a.filterCategory == "").Chosen() {
-				a.filterCategory = ""
-				a.cfg.CategoryFilter = ""
-				_ = saveConfig(a.exeDir, a.cfg)
-				a.refreshResults(0)
-			}
+			sm.Item("全部类别").Checked(a.filterCategory == "").OnClick(func() { a.setFilter(&a.filterCategory, &a.cfg.CategoryFilter, "") })
 			for _, cat := range a.categoryList() {
-				if sm.Item(categoryName(cat)).Checked(a.filterCategory == cat).Chosen() {
-					a.filterCategory = cat
-					a.cfg.CategoryFilter = cat
-					_ = saveConfig(a.exeDir, a.cfg)
-					a.refreshResults(0)
-				}
+				c := cat
+				sm.Item(categoryName(c)).Checked(a.filterCategory == c).OnClick(func() { a.setFilter(&a.filterCategory, &a.cfg.CategoryFilter, c) })
 			}
 		})
 		m.Submenu("数据手册", func(sm *ui.Menu) {
-			for i, option := range filterTypeOptions {
-				if sm.Item(option).Checked(a.filterTypes == i).Chosen() {
-					a.filterTypes = i
-					a.cfg.DatasheetOnly = i == 1
+			for i, opt := range filterTypeOptions {
+				idx := i
+				sm.Item(opt).Checked(a.filterTypes == idx).OnClick(func() {
+					a.filterTypes, a.cfg.DatasheetOnly = idx, idx == 1
 					_ = saveConfig(a.exeDir, a.cfg)
 					a.refreshResults(0)
-				}
+				})
 			}
 		})
 		m.Submenu("品牌", func(sm *ui.Menu) {
-			if sm.Item("全部品牌").Checked(a.filterMfr == "").Chosen() {
-				a.filterMfr = ""
-				a.cfg.ManufacturerFilter = ""
-				_ = saveConfig(a.exeDir, a.cfg)
-				a.refreshResults(0)
-			}
+			sm.Item("全部品牌").Checked(a.filterMfr == "").OnClick(func() { a.setFilter(&a.filterMfr, &a.cfg.ManufacturerFilter, "") })
 			for _, mfr := range a.manufacturerList() {
-				if sm.Item(mfr).Checked(strings.EqualFold(a.filterMfr, mfr)).Chosen() {
-					a.filterMfr = mfr
-					a.cfg.ManufacturerFilter = mfr
-					_ = saveConfig(a.exeDir, a.cfg)
-					a.refreshResults(0)
-				}
+				mf := mfr
+				sm.Item(mf).Checked(strings.EqualFold(a.filterMfr, mf)).OnClick(func() { a.setFilter(&a.filterMfr, &a.cfg.ManufacturerFilter, mf) })
 			}
 		})
 		if a.filterActive() {
 			m.Separator()
-			if m.Item("清除全部筛选").Chosen() {
-				a.clearFilters()
-			}
+			m.Item("清除全部筛选").OnClick(a.clearFilters)
 		}
 	})
 }
 
-// activeFilterChipsRow shows what is filtered, and only exists while
-// something is: no empty placeholder row.
-// clearFilters turns every list filter off, keeping the sidebar scope.
-func (a *app) clearFilters() {
-	a.filterStatus = 0
-	a.filterCategory = ""
-	a.filterMfr = ""
-	a.filterTypes = 0
-	a.cfg.CategoryFilter = ""
-	a.cfg.ManufacturerFilter = ""
-	a.cfg.DatasheetOnly = false
+func (a *app) setFilter(dst, cfgDst *string, val string) {
+	*dst, *cfgDst = val, val
 	_ = saveConfig(a.exeDir, a.cfg)
 	a.refreshResults(0)
 }
 
-func (a *app) activeFilterChipsRow(c *ui.Context, pal *Palette) {
-	if !a.filterActive() {
-		return
-	}
-	a.activeFilterChips(c, pal)
-	if clear := accentLink(c, "chip:clear-all", "清除筛选", pal); clear.Clicked() {
-		a.clearFilters()
-	}
+func (a *app) sortMenuBtn() {
+	toolMenuBtn("arrow-up-down", func() string {
+		if a.sortDescSig.Get() {
+			return a.sortLabelSig.Get() + " ↓"
+		}
+		return a.sortLabelSig.Get() + " ↑"
+	}, func() bool { return sortModeFromLabel(a.sortLabelSig.Get()) != SortSourceOrder }, func(m *ui.Menu) {
+		for _, opt := range sortModeOptions() {
+			o := opt
+			m.Item(o).Checked(a.sortLabel == o).OnClick(func() { a.setSort(o) })
+		}
+		m.Separator()
+		m.Item("升序").Checked(!a.sortDesc).OnClick(func() { a.setSortDesc(false) })
+		m.Item("降序").Checked(a.sortDesc).OnClick(func() { a.setSortDesc(true) })
+	})
 }
 
-// activeFilterChips lists the filters that are on, each removable on its own.
-func (a *app) activeFilterChips(c *ui.Context, pal *Palette) {
-	chip := func(key, label string, clear func()) {
-		b := ui.ButtonBase(c.Key("chip:"+key)).Height(22).Padding(0, 8).Gap(5).
-			Radius(11).Background(pal.AccentCyanBg).AlignItems(ui.Center).Label(label)
-		b.Children(func() {
-			ui.Text(c, label).FontSize(sf(10.5)).FontWeight(500).TextColor(pal.Accent).SingleLine()
-			if ic := icon("x"); ic != nil {
-				ui.Icon(c, ic).FontSize(sf(9)).TextColor(pal.Accent)
+func toolMenuBtn(iconName string, labelFn func() string, activeFn func() bool, build func(*ui.Menu)) {
+	pick := func(x, y s.Color) func() s.Color {
+		return func() s.Color {
+			if activeFn() {
+				return x
 			}
-		})
-		if b.Clicked() {
-			clear()
-			_ = saveConfig(a.exeDir, a.cfg)
-			a.refreshResults(0)
+			return y
 		}
 	}
+	ui.ButtonBase().Label(labelFn).Tooltip(labelFn).Menu(build).Style(
+		s.Height(30), s.Padding(0, 9), s.Gap(6), s.Radius(6), s.Align(s.Center), s.BorderWidth(1),
+		s.BorderColor(pick(cAccent, cBorder)), s.Background(pick(cAccentBg, cSurface)), s.Hover(s.Background(cSurfaceHover)),
+	).Children(func() {
+		if ic := icon(iconName); ic != nil {
+			ui.Icon(ic).Style(s.FontSize(12), s.TextColor(pick(cAccent, cTextMuted)))
+		}
+		ui.Text(labelFn).Style(s.FontSize(11.5), s.FontWeight(500), s.SingleLine(true), s.TextColor(pick(cAccent, cText)))
+		if ic := icon("chevron-down"); ic != nil {
+			ui.Icon(ic).Style(s.FontSize(10), s.TextColor(cTextFaint))
+		}
+	})
+}
 
-	if a.filterStatus > 0 {
-		chip("status", "状态: "+filterStatusOptions[a.filterStatus], func() { a.filterStatus = 0 })
-	}
-	if a.filterCategory != "" {
-		chip("cat", "类别: "+categoryName(a.filterCategory), func() {
-			a.filterCategory = ""
-			a.cfg.CategoryFilter = ""
+func (a *app) scopeStrip() {
+	ui.Show(func() bool { _ = a.filterVerSig.Get(); return a.workbookSelSig.Get() >= 0 || a.filterActive() }, func() {
+		hrow(func() {
+			ui.Show(func() bool { return a.workbookSelSig.Get() >= 0 }, func() {
+				ui.Text("工作表").Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextMuted), s.NoShrink(true))
+				iconBtn("chevron-left", "上一个工作表", func() { a.stepSheet(-1) })
+				ui.Combobox(a.sheetChoiceSig, a.sheetChoicesSig).Label("工作表").OnChange(func() { a.chooseSheet(a.sheetChoiceSig.Peek()) }).Style(s.Width(250))
+				iconBtn("chevron-right", "下一个工作表", func() { a.stepSheet(1) })
+				ui.Text(func() string {
+					_, _ = a.workbookSelSig.Get(), a.sheetSelSig.Get()
+					b := a.selectedBook()
+					if b == nil {
+						return ""
+					}
+					sh := a.selectedSheet()
+					if sh == "" {
+						return fmt.Sprintf("显示全部 %s 件器件", formatInt(b.Count))
+					}
+					for _, si := range b.Sheets {
+						if si.Name == sh {
+							return fmt.Sprintf("当前工作表 %s · %s 件", sh, formatInt(si.Count))
+						}
+					}
+					return sh
+				}).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.SingleLine(true))
+			})
+			ui.Spacer()
+			ui.Dynamic(func() {
+				_ = a.filterVerSig.Get()
+				if !a.filterActive() {
+					return
+				}
+				chip := func(label string, fn func()) {
+					ui.ButtonBase().Label(label).OnClick(func() { fn(); _ = saveConfig(a.exeDir, a.cfg); a.refreshResults(0) }).
+						Style(s.Height(22), s.Padding(0, 8), s.Gap(5), s.Radius(11), s.Background(cAccentBg), s.Align(s.Center)).Children(func() {
+						ui.Text(label).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(cAccent), s.SingleLine(true))
+						if ic := icon("x"); ic != nil {
+							ui.Icon(ic).Style(s.FontSize(9), s.TextColor(cAccent))
+						}
+					})
+				}
+				if a.filterStatus > 0 {
+					chip("状态: "+filterStatusOptions[a.filterStatus], func() { a.filterStatus = 0 })
+				}
+				if a.filterCategory != "" {
+					chip("类别: "+categoryName(a.filterCategory), func() { a.filterCategory, a.cfg.CategoryFilter = "", "" })
+				}
+				if a.filterMfr != "" {
+					chip("品牌: "+a.filterMfr, func() { a.filterMfr, a.cfg.ManufacturerFilter = "", "" })
+				}
+				if a.filterTypes > 0 {
+					chip(filterTypeOptions[a.filterTypes], func() { a.filterTypes, a.cfg.DatasheetOnly = 0, false })
+				}
+				accentLink("清除筛选", a.clearFilters)
+			})
+		}, s.Height(38), s.Padding(0, 20), s.Align(s.Center), s.Gap(8), s.BorderWidth(0, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cAppBg))
+	})
+}
+
+func (a *app) catalogBody() {
+	vcol(func() {
+		ui.Show(func() bool { return len(a.resultsSig.Get()) == 0 }, func() {
+			emptyState("search", "没有找到匹配的器件", "换个关键词试试，或从左侧选择其他原表分类。")
+		}, func() {
+			head := a.tableHeader()
+			a.resultListEl = ui.List(a.resultsSig, func(p *Part) int64 { return p.ID }, a.resultRow).
+				Select(a.selectedIDSig).RowHeight(38).RowWidth(706).
+				RowLabel(func(p *Part) string { return p.BHSNo + " " + p.Name() }).
+				OnActivate(func(_ *Part) { a.openEdit() }).ScrollWith(head).Label("器件列表").Style(s.Grow(1))
+			ui.Effect(func() {
+				if a.selectedIDSig.Get() > 0 {
+					a.detailScroll.ScrollTo(0, 0)
+				}
+			})
 		})
-	}
-	if a.filterMfr != "" {
-		chip("mfr", "品牌: "+a.filterMfr, func() {
-			a.filterMfr = ""
-			a.cfg.ManufacturerFilter = ""
+	}, s.Grow(1), s.MinWidth(0))
+}
+
+func (a *app) tableHeader() ui.Element {
+	return hrow(func() {
+		for _, col := range resultColumns {
+			col := col
+			if col.mode == "" {
+				ui.Text(col.label).Style(stColHdr, s.Width(col.width), s.TextAlign(s.Center))
+				continue
+			}
+			active := func() bool { return sortModeFromLabel(a.sortLabelSig.Get()) == col.mode }
+			box := ui.Row().Style(s.Height(26), s.Align(s.Center), s.NoShrink(true))
+			if col.width == 0 {
+				box.Style(s.Grow(1), s.MinWidth(130))
+			} else {
+				box.Style(s.Width(col.width))
+			}
+			box.Children(func() {
+				ui.ButtonBase().Label("按 "+col.label+" 排序").OnClick(func() {
+					if a.sortLabel == col.label {
+						a.setSortDesc(!a.sortDesc)
+					} else {
+						a.setSort(col.label)
+					}
+				}).Style(s.Height(24), s.Align(s.Center), s.Justify(s.Start), s.Gap(3)).Children(func() {
+					ui.Text(col.label).Style(s.FontSize(10.5), s.FontWeight(600), s.SingleLine(true), s.TextColor(func() s.Color {
+						if active() {
+							return cText
+						}
+						return cTextFaint
+					}))
+					ui.Show(active, func() {
+						ui.Dynamic(func() {
+							name := "arrow-up"
+							if a.sortDescSig.Get() {
+								name = "arrow-down"
+							}
+							if ic := icon(name); ic != nil {
+								ui.Icon(ic).Style(s.FontSize(9), s.TextColor(cText))
+							}
+						})
+					})
+				})
+			})
+		}
+	}, s.Height(32), s.Padding(0, 20), s.Gap(8), s.Align(s.Center), s.Overflow(s.Clip), s.BorderWidth(1, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cMainBg))
+}
+
+func (a *app) resultRow(p *Part, row ui.ListRow) {
+	r := ui.Row().Style(stRowBase, s.Background(func() s.Color {
+		if row.Selected() {
+			return cRowSelected
+		}
+		if row.Index()%2 == 1 {
+			return cRowOdd
+		}
+		return cRowEven
+	}), s.Hover(s.Background(cRowHover)))
+	r.DrawOver(func(pt *ui.Painter, rect ui.Rect) {
+		if a.selectedIDSig.Peek() == p.ID {
+			pt.Fill(ui.Rect{X: rect.X, Y: rect.Y, W: 2, H: rect.H}, a.uiCtx.Theme().Accent, 0)
+		}
+	})
+	r.Children(func() {
+		bhsCol, nameCol := cText, cText
+		if p.Status == "obsolete" {
+			bhsCol = cTextMuted
+		}
+		if p.Discontinued {
+			nameCol = cTextMuted
+		}
+		ui.Text(valueOr(p.BHSNo, "未编号")).Style(s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(600), s.TextColor(bhsCol), s.Width(98), s.SingleLine(true))
+		hrow(func() {
+			ui.Text(p.Name()).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(nameCol), s.Shrink(1), s.SingleLine(true))
+		}, s.Grow(1), s.MinWidth(120), s.Gap(8), s.Align(s.Center), s.Overflow(s.Clip))
+		ui.Text(valueOr(p.Spec, "—")).Style(stSub, s.Width(122), s.SingleLine(true))
+		ui.Text(valueOr(p.Manufacturer, "—")).Style(stSub, s.Width(82), s.SingleLine(true))
+		ui.Text(p.SourceLabel()).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(92), s.SingleLine(true))
+		hrow(func() {
+			ui.Dynamic(func() {
+				_ = a.pdfVerSig.Get()
+				pdfs := a.pdfScanner.FindForBHS(p.BHSNo)
+				if len(pdfs) == 0 {
+					ui.Text("—").Style(s.FontSize(10.5), s.TextColor(cTextFaint))
+					return
+				}
+				ui.ButtonBase().Label("查看数据手册").OnClick(func() {
+					a.selectedIDSig.Set(p.ID)
+					a.inspectorOpen = true
+					a.inspectorSig.Set(true)
+					a.detailScroll.ScrollTo(0, 0)
+					if len(pdfs) == 1 {
+						a.openPDFInDefault(pdfs[0].FullPath)
+					} else {
+						a.toast(fmt.Sprintf("%s 有 %d 份数据手册，见右侧详情", p.BHSNo, len(pdfs)))
+					}
+				}).Style(s.Height(22), s.Padding(0, 4), s.Radius(uiRadius), s.Align(s.Center), s.Hover(s.Background(cAccentBg))).Children(func() {
+					ui.Textf("%d", len(pdfs)).Style(s.FontSize(10.5), s.FontWeight(600), s.FontFeatures("tnum"), s.TextColor(cAccent))
+				})
+			})
+		}, s.Width(48), stCenter)
+		hrow(func() { statusDot(p.Status) }, s.Width(56), s.Justify(s.Center))
+	})
+}
+
+func (a *app) detailPanel() {
+	vcol(func() {
+		ui.Dynamic(func() {
+			selID := a.selectedIDSig.Get()
+			_ = a.resultsSig.Get()
+			var p *Part
+			for _, item := range a.results {
+				if item.ID == selID {
+					p = item
+					break
+				}
+			}
+			if p == nil {
+				hrow(func() {
+					ui.Text("器件详情").Style(s.FontSize(12), s.FontWeight(600), s.TextColor(cTextMuted))
+					ui.Spacer()
+					iconBtn("x", "隐藏详情栏", func() {
+						a.inspectorOpen, a.cfg.DetailPinned = false, false
+						a.inspectorSig.Set(false)
+						a.detailPinnedSig.Set(false)
+						_ = saveConfig(a.exeDir, a.cfg)
+					})
+				}, s.Padding(14, 18), s.Align(s.Center))
+				emptyState("info", "选择一个器件", "点击列表中的任意一行，规格、来源与手册会显示在这里。")
+				return
+			}
+			a.detailHeader(p)
+			ui.Divider().Style(s.Background(cBorderSubtle))
+			ui.ScrollView().TrackScroll(a.detailScroll).Selectable().Style(s.Grow(1), s.Padding(14, 18, 24, 18), s.Gap(14)).Children(func() {
+				a.datasheetCard(p)
+				a.sourceCard(p)
+				a.detailSection("规格", [][2]string{{"型号", p.Spec}, {"品牌", p.Manufacturer}, {"订货号", p.OrderNo}, {"单位", p.Unit}, {"属性", p.Dispo}})
+				a.detailSection("分类与机型", [][2]string{{"类别", categoryName(p.Category)}, {"子类别", p.Subcategory}, {"机型 / 功能", p.Machine}, {"认证", p.Cert}, {"WHR 进口", p.ImportFlag}})
+				a.detailSection("替代与关联", [][2]string{{"CN 零件号", p.CNPartNo}, {"DongAn 外包号", p.DonganPartNo}, {"S 零件号", p.SPartNo}})
+				a.alternateLinks(p)
+				a.detailSection("库存与供货", [][2]string{{"价格", p.Price}, {"备件级别", p.SpareLevel}, {"当前库存", p.Stock}, {"安全库存", p.SafetyStock}, {"协议库存", p.ProtocolStock}, {"起订量 MOQ", p.MOQ}, {"货期", p.Delivery}, {"SLOB", p.SLOB}})
+				if p.Remark != "" {
+					a.detailSection("备注", [][2]string{{"说明", p.Remark}})
+				}
+				ui.Textf("记录 #%d · 更新于 %s", p.ID, valueOr(formatImportedAt(p.UpdatedAt), "—")).Style(stMeta, s.Wrap(true))
+			})
 		})
+	}, s.Width(336), s.NoShrink(true), stFillH, s.Background(cSidebarBg), s.BorderWidth(0, 0, 0, 1), s.BorderColor(cBorder))
+}
+
+func (a *app) detailHeader(p *Part) {
+	vcol(func() {
+		hrow(func() {
+			statusDot(p.Status)
+			ui.Spacer()
+			iconBtn("copy", "复制零件号", func() {
+				if p.BHSNo != "" {
+					a.copyText(p.BHSNo)
+				}
+			})
+			iconBtn("x", "收起详情", func() { a.inspectorOpen = false; a.inspectorSig.Set(false) })
+		}, s.Align(s.Center))
+		ui.Column().Selectable().Style(s.Gap(2)).Children(func() {
+			a.copyOnDbl(ui.Text(valueOr(p.BHSNo, "未编号")).Selectable().Style(s.FontSize(19), s.FontWeight(600), s.Font("monospace"), s.LetterSpacing(-0.3), s.TextColor(cText), s.SingleLine(true)), p.BHSNo)
+			a.copyOnDbl(ui.Text(p.Name()).Selectable().Style(s.FontSize(13), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), p.Name())
+			if sec := p.SecondaryName(); sec != "" {
+				ui.Text(sec).Style(s.FontSize(11), s.TextColor(cTextFaint), s.Wrap(true))
+			}
+			if line := strings.Trim(strings.Join([]string{p.Spec, p.Manufacturer}, " · "), " ·"); line != "" {
+				ui.Text(line).Style(s.FontSize(11), s.TextColor(cTextMuted), s.SingleLine(true))
+			}
+		})
+		hrow(func() {
+			ui.PrimaryButton("修改器件").OnClick(a.openEdit).Style(s.Height(28), s.Padding(0, 12))
+			if p.SourceFile != "" {
+				ui.ButtonBase().Label("在分类中定位").Tooltip("在分类中定位").OnClick(func() { a.showPartSource(p) }).Style(stQuietBtn).Children(func() {
+					if ic := icon("folder-open"); ic != nil {
+						ui.Icon(ic).Style(s.FontSize(13), s.TextColor(cTextMuted))
+					}
+					ui.Text("在分类中定位").Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(cTextMuted), s.SingleLine(true))
+				})
+			}
+		}, s.Gap(8), s.Margin(2, 0, 0, 0))
+	}, s.Gap(8), s.Padding(14, 18))
+}
+
+func (a *app) datasheetCard(p *Part) {
+	ui.Dynamic(func() {
+		_ = a.pdfVerSig.Get()
+		matched, hidden := a.pdfScanner.FindForBHS(p.BHSNo), a.pdfScanner.DedupedGroupCount(p.BHSNo)
+		vcol(func() {
+			hrow(func() {
+				ui.Text("数据手册").Style(stSecLabel)
+				if len(matched) > 0 {
+					ui.Textf("%d 份", len(matched)).Style(s.FontSize(10), s.FontWeight(600), s.TextColor(cAccent))
+				}
+				ui.Spacer()
+				if a.pdfScanner.Scanning() {
+					ui.Text("同步中…").Style(stMeta)
+				}
+				accentLink("文件列表", a.openFileList)
+			}, s.Align(s.Center), s.Gap(6))
+			if len(matched) == 0 {
+				ui.Text("没有匹配的手册").Style(stSub)
+				ui.Text("文件名需包含零件号 " + valueOr(p.BHSNo, "-")).Style(stMeta)
+				hrow(func() {
+					accentLink("配置目录", a.openDatasheetSettings)
+					accentLink("同步索引", func() { a.scanDatasheetsAsync(true) })
+				}, s.Gap(14), s.Margin(2, 0, 0, 0))
+				return
+			}
+			ui.Column().Dividers(stDiv).Children(func() {
+				for _, pdf := range matched {
+					pdf := pdf
+					ui.Column().Selectable().Style(s.Padding(7, 0), s.Gap(4)).Children(func() {
+						a.copyOnDbl(ui.Text(pdf.Name).Selectable().Style(s.FontSize(11), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), pdf.Name)
+						hrow(func() {
+							ui.Text(formatFileSize(pdf.Size) + " · " + formatModTime(pdf.ModTime)).Style(stMeta)
+							ui.Spacer()
+							accentLink("打开", func() { a.openPDFInDefault(pdf.FullPath) })
+							accentLink("定位", func() { revealPDF(pdf.FullPath) })
+						}, s.Align(s.Center), s.Gap(8))
+					})
+				}
+			})
+			if hidden > 0 {
+				ui.Textf("另有 %d 份同名同大小的文件按重复处理，未显示。", hidden).Style(stMeta, s.Wrap(true))
+			}
+		}, s.Gap(6))
+	})
+}
+
+func (a *app) sourceCard(p *Part) {
+	if p.SourceFile == "" {
+		vcol(func() {
+			ui.Text("来源").Style(stSecLabel)
+			ui.Text("手动维护记录（未关联原表）").Style(s.FontSize(11), s.TextColor(cTextMuted), s.Wrap(true))
+		}, s.Gap(4))
+		return
 	}
-	if a.filterTypes > 0 {
-		chip("pdf", filterTypeOptions[a.filterTypes], func() {
-			a.filterTypes = 0
-			a.cfg.DatasheetOnly = false
+	multiSheet := slices.ContainsFunc(a.books, func(b WorkbookInfo) bool { return b.SourceFile == p.SourceFile && len(b.Sheets) > 1 })
+	vcol(func() {
+		ui.Text("来源").Style(stSecLabel)
+		ui.Column().Selectable().Style(s.Gap(3)).Children(func() {
+			a.copyOnDbl(ui.Text(p.SourceFile).Selectable().Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), p.SourceFile)
+			sh := valueOr(p.SourceSheet, p.Subcategory)
+			if p.SourceRow > 0 {
+				sh = fmt.Sprintf("%s · 第 %d 行", sh, p.SourceRow)
+			}
+			ui.Text(sh).Style(stMeta)
+		})
+		hrow(func() {
+			accentLink("打开本地副本", func() { a.openExcelFile(p.SourceFile) })
+			accentLink("定位副本", func() { a.locateExcelFile(p.SourceFile) })
+			if multiSheet {
+				accentLink("下一个工作表", func() { a.stepSheet(1) })
+			}
+		}, s.Gap(10), s.Margin(2, 0, 0, 0))
+	}, s.Gap(6))
+}
+
+func (a *app) detailSection(title string, fields [][2]string) {
+	if !slices.ContainsFunc(fields, func(f [2]string) bool { return strings.TrimSpace(f[1]) != "" }) {
+		return
+	}
+	vcol(func() {
+		ui.Text(title).Style(stSecLabel)
+		for _, f := range fields {
+			if strings.TrimSpace(f[1]) == "" {
+				continue
+			}
+			val := f[1]
+			hrow(func() {
+				ui.Text(f[0]).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(96), s.NoShrink(true))
+				a.copyOnDbl(ui.Text(val).Selectable().Style(s.FontSize(11.5), s.TextColor(cText), s.Grow(1), s.Wrap(true)), val)
+			}, s.Align(s.Start), s.Gap(10), s.Padding(4, 0))
+		}
+	}, s.Gap(6))
+}
+
+func (a *app) alternateLinks(p *Part) {
+	if strings.TrimSpace(p.AlternateNo) == "" && strings.TrimSpace(p.RelatedPart) == "" {
+		return
+	}
+	vcol(func() {
+		ui.Text("替代零件").Style(stSecLabel)
+		for _, l := range [][2]string{{"旧零件号 / G No.", p.AlternateNo}, {"二手 / 关联零件号", p.RelatedPart}} {
+			val := strings.TrimSpace(l[1])
+			if val == "" {
+				continue
+			}
+			hrow(func() {
+				ui.Text(l[0]).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(96), s.NoShrink(true))
+				hrow(func() {
+					for _, tok := range splitPartNumbers(val) {
+						t := tok
+						if !looksLikePartNumber(t) {
+							ui.Text(t).Selectable().Style(s.FontSize(11.5), s.TextColor(cText), s.Wrap(true))
+							continue
+						}
+						accentLink(t, func() {
+							if !a.jumpToPart(t) {
+								a.copyText(t)
+								a.toast("库中没有 " + t + "，已复制该零件号")
+							}
+						})
+					}
+				}, s.Grow(1), s.Gap(8), s.Wrap(true))
+			}, s.Align(s.Start), s.Gap(10), s.Padding(4, 0))
+		}
+	}, s.Gap(6))
+}
+
+func (a *app) statusBar() {
+	hrow(func() {
+		ui.Box().Style(stSize(6, 6), s.Radius(3), s.Background(cSuccess))
+		ui.Text("已连接数据库").Style(s.FontSize(10.5), s.TextColor(cTextMuted), s.SingleLine(true))
+		ui.Text(func() string { return "共 " + formatInt(a.summarySig.Get().Total) + " 件器件" }).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.SingleLine(true))
+		ui.Show(func() bool { _ = a.pdfVerSig.Get(); return a.pdfScanner.Count() > 0 }, func() {
+			ui.Text(func() string {
+				_ = a.pdfVerSig.Get()
+				return fmt.Sprintf("手册库 %s 份", formatInt(a.pdfScanner.Count()))
+			}).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.SingleLine(true))
+		})
+		ui.Show(func() bool { _ = a.filterVerSig.Get(); return a.filterActive() }, func() {
+			ui.Text(func() string { return fmt.Sprintf("当前筛选显示 %s 件", formatInt(len(a.resultsSig.Get()))) }).Style(s.FontSize(10.5), s.TextColor(cAccent), s.SingleLine(true))
+		})
+		ui.Spacer()
+		ui.Text("Ctrl+F 搜索 · 双击行修改").Selectable().Style(stMeta)
+	}, s.Height(28), s.Padding(0, 20), s.Gap(10), s.Align(s.Center), s.BorderWidth(1, 0, 0, 0), s.BorderColor(cBorderSubtle), s.Background(cStatusBarBg))
+}
+
+// Dialogs.
+func (a *app) formDialog(panel ui.Element) {
+	panel.Selectable().Style(stModalCard, s.Width(660))
+	d := a.draft
+	fBHS, fCat, fCN, fEN := ui.NewSignal(d.BHSNo), ui.NewSignal(d.Category), ui.NewSignal(d.DescriptionCN), ui.NewSignal(d.DescriptionEN)
+	fSpec, fMfr, fOrd, fUnit := ui.NewSignal(d.Spec), ui.NewSignal(d.Manufacturer), ui.NewSignal(d.OrderNo), ui.NewSignal(d.Unit)
+	fDispo, fCert, fMach, fStatus, fRem := ui.NewSignal(d.Dispo), ui.NewSignal(d.Cert), ui.NewSignal(d.Machine), ui.NewSignal(statusLabel(d.Status)), ui.NewSignal(d.Remark)
+	errSig := ui.NewSignal("")
+	closeForm := func() { a.formOpen = false; a.formOpenSig.Set(false) }
+
+	title := "新增器件"
+	if a.editing {
+		title = "修改器件"
+	}
+	modalHeader(func() string { return title }, "填写参数并保存到本地器件库。", closeForm)
+	ui.Divider().Style(s.Background(cBorderSubtle))
+	ui.Box().Style(s.Columns(s.Repeat(2, s.Fr(1))), s.GapX(14), s.GapY(7)).Children(func() {
+		ui.Field("零件号 *", func() { ui.TextInput(fBHS).AutoFocus() }).Style(s.Grow(1))
+		for _, pair := range []struct {
+			lbl string
+			sig *ui.Signal[string]
+		}{
+			{"类别 *", fCat}, {"中文名称", fCN}, {"英文名称", fEN}, {"型号 / 规格", fSpec}, {"品牌 / 供应商", fMfr},
+			{"订货号", fOrd}, {"单位", fUnit}, {"属性 / Dispo", fDispo}, {"认证", fCert}, {"机型 / 功能", fMach},
+		} {
+			p := pair
+			ui.Field(p.lbl, func() { ui.TextInput(p.sig) }).Style(s.Grow(1))
+		}
+		ui.Field("状态", func() { ui.Select(fStatus, []string{"有效", "停用", "历史"}) }).Style(s.Grow(1))
+		ui.Field("备注", func() { ui.TextArea(fRem).Style(s.Height(56)) }).Style(s.ColumnSpan(2))
+	})
+	ui.Show(func() bool { return a.duplicateDraftCount(fBHS.Get()) > 0 }, func() {
+		ui.Text(func() string {
+			return fmt.Sprintf("另有 %d 条相同零件号的记录；保存后它们都会保留。", a.duplicateDraftCount(fBHS.Get()))
+		}).Style(s.FontSize(10.5), s.TextColor(cWarningText))
+	})
+	ui.Show(func() bool { return errSig.Get() != "" }, func() { ui.Text(errSig).Style(stErrBox) })
+	hrow(func() {
+		btn("取消", closeForm, 30)
+		pbtn("保存", func() {
+			p := d
+			p.BHSNo, p.Category, p.DescriptionCN, p.DescriptionEN = fBHS.Peek(), fCat.Peek(), fCN.Peek(), fEN.Peek()
+			p.Spec, p.Manufacturer, p.OrderNo, p.Unit = fSpec.Peek(), fMfr.Peek(), fOrd.Peek(), fUnit.Peek()
+			p.Dispo, p.Cert, p.Machine, p.Status, p.Remark = fDispo.Peek(), fCert.Peek(), fMach.Peek(), statusValue(fStatus.Peek()), fRem.Peek()
+			if msg := a.savePartDraft(p); msg != "" {
+				errSig.Set(msg)
+			}
+		}, 30)
+	}, s.Justify(s.End), s.Gap(8), s.Margin(8, 0, 0, 0))
+}
+
+func (a *app) settingsDialog(panel ui.Element) {
+	panel.Style(stModalCard, s.Width(700), s.Height(s.Percent(86)))
+	tabSig := ui.NewSignal(0)
+	dsSig, mlSig, exSig := ui.NewSignal(strings.Join(a.cfg.DatasheetPaths, "\n")), ui.NewSignal(strings.Join(a.cfg.MasterlistPaths, "\n")), ui.NewSignal(strings.Join(a.cfg.ExcludedWorkbooks, "\n"))
+	errSig, readerSig := ui.NewSignal(""), ui.NewSignal(a.cfg.PDFReaderPath)
+	closeSet := func() { a.datasheetModalOpen = false; a.settingsOpenSig.Set(false) }
+
+	modalHeader(func() string { return "设置" }, "手册与原始表格的存放位置、状态栏和 PDF 打开方式。", closeSet)
+	ui.Divider().Style(s.Background(cBorderSubtle))
+	ui.Tabs(tabSig, "数据手册目录", "原表目录", "常规")
+	ui.ScrollView().Selectable().Style(s.Grow(1), s.Padding(0, 2, 2, 2)).Children(func() {
+		ui.TabPanels(tabSig,
+			func() { a.settingsDatasheetTab(dsSig) },
+			func() { a.settingsExcelTab(mlSig, exSig) },
+			func() { a.settingsGeneralTab(readerSig) },
+		)
+	})
+	ui.Show(func() bool { return errSig.Get() != "" }, func() { ui.Text(errSig).Style(stErrBox) })
+	hrow(func() {
+		ui.Show(func() bool { return tabSig.Get() == 0 }, func() { btn("同步手册文件列表", a.syncFileListAsync, 30) })
+		ui.Show(func() bool { return tabSig.Get() != 2 }, func() {
+			pbtn("保存路径设置", func() {
+				if msg := a.savePathsSettings(dsSig.Peek(), mlSig.Peek(), exSig.Peek(), readerSig.Peek()); msg != "" {
+					errSig.Set(msg)
+				}
+			}, 30)
+		})
+		btn("关闭", closeSet, 30)
+	}, s.Justify(s.End), s.Gap(8), s.Margin(6, 0, 0, 0))
+}
+
+func (a *app) settingsDatasheetTab(dsSig *ui.Signal[string]) {
+	vcol(func() {
+		ui.Field("手册根目录（每行一条，含子文件夹）", func() { ui.TextArea(dsSig).Style(s.Height(90)) })
+		ui.Text(`可填写本地文件夹、映射网络盘（Z:\手册）或 UNC 路径（\\server\share\pdf）。网络盘不可达时沿用上次索引。`).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Wrap(true))
+		ui.Dynamic(func() {
+			_ = a.pdfVerSig.Get()
+			hrow(func() {
+				ui.Text("扫描状态").Style(stSecLabel)
+				ui.Spacer()
+				if a.pdfScanner.Scanning() {
+					ui.Text("正在扫描…").Style(s.FontSize(10), s.TextColor(cAccent))
+				}
+			}, s.Align(s.Center))
+			ui.Column().Dividers(stDiv).Children(func() {
+				statuses := a.pdfScanner.Status()
+				if len(statuses) == 0 {
+					ui.Text("暂无已配置路径").Style(s.FontSize(11), s.TextColor(cTextMuted), s.Padding(8, 10))
+				}
+				for _, st := range statuses {
+					dot, desc := cDanger, fmt.Sprintf("%s · 目录或网络盘不可用", st.ResolvedPath)
+					if st.Exists {
+						dot, desc = cSuccess, fmt.Sprintf("%s · 含子文件夹 %s 份 PDF", st.ResolvedPath, formatInt(st.Count))
+					}
+					hrow(func() {
+						ui.Box().Style(stSize(6, 6), s.Radius(3), s.Background(dot), s.Margin(4, 0, 0, 0))
+						vcol(func() {
+							ui.Text(st.ConfiguredPath).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(cText), s.SingleLine(true))
+							ui.Text(desc).Style(stMeta)
+							if st.Error != "" {
+								ui.Text(st.Error).Style(s.FontSize(10), s.TextColor(cWarningText), s.Wrap(true))
+							}
+						}, s.Grow(1), s.Gap(2))
+					}, s.Align(s.Start), s.Gap(9), s.Padding(7, 2))
+				}
+			})
+			hrow(func() {
+				ui.Textf("共索引 %s 份 PDF", formatInt(a.pdfScanner.Count())).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(cText))
+				ui.Spacer()
+				if a.pdfScanner.FromCache() {
+					ui.Text("来自本地缓存").Style(stMeta)
+				}
+				if at := a.pdfScanner.ScannedAt(); !at.IsZero() {
+					ui.Text(at.Format("2006.01.02 15:04")).Style(stMeta)
+				}
+			}, s.Align(s.Center), s.Gap(8))
+		})
+	}, s.Gap(12))
+}
+
+func (a *app) settingsExcelTab(mlSig, exSig *ui.Signal[string]) {
+	vcol(func() {
+		ui.Field("原表目录（每行一条）", func() { ui.TextArea(mlSig).Style(s.Height(90)) })
+		ui.Field("排除的原表（每行一个文件名或完整路径，也可填目录排除其下全部原表）", func() { ui.TextArea(exSig).Style(s.Height(72)) })
+		ui.Text("排除项不参与导入，也不会下载到本地副本。").Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Wrap(true))
+		ui.Text("当前原表路径检测与 Excel 文件数:").Style(s.FontSize(10.5), s.FontWeight(700), s.TextColor(cTextFaint))
+		ui.Dynamic(func() {
+			statuses := checkExcelDirStatuses(a.exeDir, strings.Split(mlSig.Get(), "\n"))
+			ui.Column().Dividers(stDiv).Style(stBorder(1, cBorder), s.Radius(6), s.Background(cSurface)).Children(func() {
+				if len(statuses) == 0 {
+					ui.Text("暂无已配置路径").Style(s.FontSize(11), s.TextColor(cTextMuted), s.Padding(8, 10))
+				}
+				for _, st := range statuses {
+					dot, desc := cDanger, fmt.Sprintf("-> %s (目录不存在)", st.ResolvedPath)
+					if st.Exists {
+						dot, desc = cSuccess, fmt.Sprintf("-> %s (已检索到 %d 份 Excel 表格)", st.ResolvedPath, st.FileCount)
+					}
+					hrow(func() {
+						ui.Box().Style(stSize(6, 6), s.Radius(3), s.Background(dot))
+						vcol(func() {
+							ui.Text(st.ConfiguredPath).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(cText), s.SingleLine(true))
+							ui.Text(desc).Style(s.FontSize(10.5), s.TextColor(cTextMuted), s.SingleLine(true))
+						}, s.Grow(1), s.Gap(1))
+					}, s.Align(s.Center), s.Gap(8), s.Padding(6, 10))
+				}
+			})
+		})
+	}, s.Gap(12))
+}
+
+func (a *app) settingsGeneralTab(readerSig *ui.Signal[string]) {
+	traySig, closeTraySig := ui.NewSignal(a.cfg.TrayEnabled), ui.NewSignal(a.cfg.CloseToTray)
+	pwdOnSig, pwdSig := ui.NewSignal(a.cfg.OpenExcelPassword), ui.NewSignal(a.cfg.ExcelPassword)
+	autoSyncSig, roSig, ageSig := ui.NewSignal(float64(a.cfg.AutoSyncMinutes)), ui.NewSignal(a.cfg.ReadOnlyPDF), ui.NewSignal(float64(a.cfg.PDFIndexMaxAgeMinutes))
+
+	sRow := func(title, desc string, ctrl func()) {
+		hrow(func() {
+			vcol(func() { ui.Text(title).Style(stSetTitle); ui.Text(desc).Style(stSetDesc) }, s.Grow(1), s.Gap(2))
+			ctrl()
+		}, s.Align(s.Center), s.Gap(10), s.Padding(9, 2))
+	}
+	sSwitch := func(title, desc string, sig *ui.Signal[bool], onChange func()) {
+		sRow(title, desc, func() { ui.Switch(sig, "").Label(title).OnChange(onChange) })
+	}
+	vcol(func() {
+		ui.Text("外观与界面").Style(stSecLabel)
+		ui.Column().Dividers(stDiv).Children(func() {
+			sRow("外观", "跟随系统时随 Windows 的浅色/深色设置变化，也可以固定为浅色或深色。", func() {
+				ui.Segmented(a.themeModeSig, "跟随系统", "浅色", "深色").Label("外观").OnChange(func() {
+					a.cfg.Theme = []string{"auto", "light", "dark"}[a.themeModeSig.Peek()]
+					a.applyTheme()
+					_ = saveConfig(a.exeDir, a.cfg)
+				})
+			})
+			hrow(func() {
+				vcol(func() {
+					ui.Text("文字大小").Style(stSetTitle)
+					ui.Text(func() string {
+						return fmt.Sprintf("当前 %d%%；拖动滑块或点 − / + 调整，新的字号立即生效。", int(clampFontScale(a.fontScaleSig.Get())*100))
+					}).Style(stSetDesc)
+				}, s.Grow(1), s.Gap(2))
+				hrow(func() {
+					ui.Button("−").OnClick(func() { a.setFontScale(a.cfg.FontScale - 0.05) }).Style(s.Height(26), s.Width(28))
+					ui.Slider(a.fontScaleSig, 0.8, 1.5).Label("文字大小").OnChange(func() { a.setFontScale(a.fontScaleSig.Peek()) }).Style(s.Grow(1))
+					ui.Button("+").OnClick(func() { a.setFontScale(a.cfg.FontScale + 0.05) }).Style(s.Height(26), s.Width(28))
+				}, s.Width(200), s.NoShrink(true), s.Gap(6), s.Align(s.Center))
+			}, s.Align(s.Center), s.Gap(10), s.Padding(9, 2))
+			sSwitch("详情栏常驻", "没有选中器件时也保留右侧详情栏，列表宽度保持不变。", a.detailPinnedSig, func() {
+				on := a.detailPinnedSig.Peek()
+				a.cfg.DetailPinned, a.inspectorOpen = on, on
+				a.inspectorSig.Set(on)
+				_ = saveConfig(a.exeDir, a.cfg)
+			})
+		})
+
+		ui.Text("状态栏").Style(stSecLabel, s.Margin(6, 0, 0, 0))
+		ui.Column().Dividers(stDiv).Children(func() {
+			sSwitch("常驻状态栏", "在 Windows 通知区域显示程序图标，并可从那里唤起窗口。", traySig, func() {
+				a.cfg.TrayEnabled = traySig.Peek()
+				if !a.cfg.TrayEnabled {
+					a.cfg.CloseToTray = false
+					closeTraySig.Set(false)
+					if a.win != nil {
+						a.win.SetSkipTaskbar(false)
+					}
+				}
+				_ = saveConfig(a.exeDir, a.cfg)
+				a.applyTraySetting()
+			})
+			sRow("关闭窗口时隐藏到状态栏", "关闭窗口不退出程序，改从状态栏图标恢复；退出请用图标菜单的“退出”。", func() {
+				ui.Switch(closeTraySig, "").Label("关闭窗口时隐藏到状态栏").Disabled(func() bool { return !traySig.Get() }).OnChange(func() {
+					a.cfg.CloseToTray = closeTraySig.Peek()
+					a.trayStatusSig.Set(a.trayStatusLine())
+					_ = saveConfig(a.exeDir, a.cfg)
+				})
+			})
+			ui.Text(a.trayStatusSig).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Padding(4, 2, 9, 2), s.SingleLine(true))
+		})
+
+		ui.Text("原始表格").Style(stSecLabel, s.Margin(6, 0, 0, 0))
+		ui.Column().Dividers(stDiv).Children(func() {
+			sSwitch("使用密码打开原表", "原表设置了编辑密码时，用已保存的密码通过 Excel 打开本地副本，不再弹密码框。", pwdOnSig, func() {
+				a.cfg.OpenExcelPassword = pwdOnSig.Peek()
+				_ = saveConfig(a.exeDir, a.cfg)
+			})
+			hrow(func() {
+				ui.TextInput(pwdSig).Password(true).Placeholder("原表的编辑密码").Label("原表编辑密码").Style(s.Grow(1))
+				btn("保存", func() {
+					a.cfg.ExcelPassword = strings.TrimSpace(pwdSig.Peek())
+					_ = saveConfig(a.exeDir, a.cfg)
+					a.toast("已保存原表密码")
+				}, 28)
+			}, s.Gap(8), s.Padding(4, 2, 9, 2))
+			hrow(func() {
+				vcol(func() {
+					ui.Text("自动同步原表").Style(stSetTitle)
+					ui.Text(func() string {
+						return fmt.Sprintf("每 %d 分钟把原表的最新版本下载到本地副本并导入；0 表示只在手动同步时进行。", int(autoSyncSig.Get()))
+					}).Style(stSetDesc)
+				}, s.Grow(1), s.Gap(2))
+				ui.NumberInput(autoSyncSig, 0, 1440, 15).Label("自动同步间隔（分钟）").OnChange(func() {
+					a.cfg.AutoSyncMinutes = int(autoSyncSig.Peek())
+					_ = saveConfig(a.exeDir, a.cfg)
+					a.restartAutoSync()
+				}).Style(s.Width(140), s.NoShrink(true))
+			}, s.Align(s.Center), s.Gap(10), s.Padding(9, 2))
+			hrow(func() {
+				ui.Text("本地副本目录：" + localWorkbookDir(a.exeDir)).Selectable().Style(stMeta)
+				ui.Spacer()
+				btn("打开副本目录", func() { _ = shellOpenPath(localWorkbookDir(a.exeDir)) }, 26)
+			}, s.Align(s.Center), s.Gap(8), s.Padding(4, 2, 9, 2))
+		})
+
+		ui.Text("数据手册").Style(stSecLabel, s.Margin(6, 0, 0, 0))
+		ui.Column().Dividers(stDiv).Children(func() {
+			sSwitch("以只读方式打开 PDF", "打开数据手册时使用只读副本，避免误编辑或占用网络盘上的原文件。", roSig, func() {
+				a.cfg.ReadOnlyPDF = roSig.Peek()
+				_ = saveConfig(a.exeDir, a.cfg)
+			})
+			hrow(func() {
+				ui.TextInput(readerSig).Placeholder(`C:\Program Files\SumatraPDF\SumatraPDF.exe`).Label("PDF 阅读器路径").Style(s.Grow(1))
+				btn("浏览...", func() {
+					if a.win == nil {
+						return
+					}
+					if paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.win, Title: "选择 PDF 阅读器", Filters: []mygo.FileFilter{{Name: "程序 (*.exe)", Extensions: []string{"exe"}}}}); err == nil && len(paths) > 0 {
+						a.cfg.PDFReaderPath = paths[0]
+						readerSig.Set(paths[0])
+						_ = saveConfig(a.exeDir, a.cfg)
+					}
+				}, 28)
+			}, s.Gap(8), s.Padding(4, 2, 9, 2))
+			hrow(func() {
+				vcol(func() {
+					ui.Text("索引过期时间").Style(stSetTitle)
+					ui.Text(func() string {
+						return fmt.Sprintf("当前 %d 分钟；索引保存在 data\\pdf-index.json，下次启动秒开。", int(ageSig.Get()))
+					}).Style(stSetDesc)
+				}, s.Grow(1), s.Gap(2))
+				ui.NumberInput(ageSig, 0, 1440, 5).Label("索引过期时间（分钟）").OnChange(func() { a.cfg.PDFIndexMaxAgeMinutes = int(ageSig.Peek()); _ = saveConfig(a.exeDir, a.cfg) }).Style(s.Width(140), s.NoShrink(true))
+			}, s.Align(s.Center), s.Gap(10), s.Padding(9, 2))
+			hrow(func() {
+				ui.Text(func() string { _ = a.pdfVerSig.Get(); return a.fileLibraryMeta() }).Style(s.FontSize(10.5), s.TextColor(cTextMuted), s.SingleLine(true))
+				ui.Spacer()
+				btn("重建索引", func() { a.scanDatasheetsAsync(true) }, 26)
+				btn("手册文件列表", a.openFileList, 26)
+			}, s.Align(s.Center), s.Gap(8), s.Padding(4, 2, 9, 2))
+		})
+	}, s.Gap(10))
+}
+
+func (a *app) syncDialog(panel ui.Element) {
+	panel.Selectable().Style(stModalCard, s.Width(580))
+	closeSync := func() { a.syncModalOpen = false; a.syncOpenSig.Set(false) }
+	modalHeader(func() string {
+		if a.syncDryRunSig.Get() {
+			return "预览同步结果"
+		}
+		return "同步原表"
+	}, "只读取原表，增量更新器件库；手工维护的记录不会被覆盖。", closeSync)
+	ui.Divider().Style(s.Background(cBorder))
+
+	ui.Dynamic(func() {
+		if a.syncRunningSig.Get() {
+			vcol(func() {
+				ui.Spinner()
+				ui.Text("正在读取原表并比对器件库").Style(s.FontSize(13.5), s.FontWeight(600), s.TextColor(cText))
+				ui.Text("识别每个工作表的表头与零件号").Style(s.FontSize(11), s.TextColor(cTextMuted))
+			}, stCenter, s.Gap(10), s.Padding(30))
+			return
+		}
+		if errMsg := a.syncErrSig.Get(); errMsg != "" {
+			vcol(func() {
+				ui.Text("同步过程中出现错误").Style(s.FontSize(13), s.FontWeight(700), s.TextColor(cDangerText))
+				ui.Text(errMsg).Style(s.FontSize(11.5), s.TextColor(cText), s.Wrap(true))
+			}, s.Padding(12), s.Gap(6), s.Radius(6), s.Background(cDangerBg), stBorder(1, cDangerBorder))
+			return
+		}
+		if res := a.syncResultSig.Get(); res != nil {
+			vcol(func() {
+				hrow(func() {
+					if ic := icon("circle-check"); ic != nil {
+						ui.Icon(ic).Style(s.FontSize(16), s.TextColor(cSuccess))
+					}
+					ui.Text(res.SummaryMessage).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(cText), s.Wrap(true))
+				}, s.Padding(10, 14), s.Gap(6), s.Radius(7), s.Background(cSurface), stBorder(1, cBorderSubtle), s.Align(s.Center))
+				ui.Box().Style(s.Columns(s.Repeat(3, s.Fr(1))), s.GapX(10), s.GapY(8)).Children(func() {
+					for _, st := range [][2]string{
+						{"扫描表格", fmt.Sprintf("%d 份", res.FilesScanned)}, {"扫描工作表", fmt.Sprintf("%d 个", res.SheetsScanned)},
+						{"新增器件", fmt.Sprintf("+%d", res.NewPartsAdded)}, {"更新器件", fmt.Sprintf("%d", res.UpdatedParts)},
+						{"无变化", fmt.Sprintf("%d", res.UnchangedParts)}, {"手工保护", fmt.Sprintf("%d", res.ManualPreserved)},
+					} {
+						vcol(func() {
+							ui.Text(st[0]).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.SingleLine(true))
+							ui.Text(st[1]).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(cText), s.SingleLine(true))
+						}, s.Padding(9, 12), s.Gap(3), s.Radius(7), s.Background(cSurface))
+					}
+				})
+				if len(res.Errors) > 0 {
+					vcol(func() {
+						ui.Text("部分文件读取提示:").Style(s.FontSize(11), s.FontWeight(700), s.TextColor(cWarningText))
+						for _, e := range res.Errors {
+							ui.Text("· "+e).Style(s.FontSize(10.5), s.TextColor(cTextMuted), s.Wrap(true))
+						}
+					}, s.Padding(8), s.Gap(3), s.Radius(6), s.Background(cWarningBg))
+				}
+			}, s.Gap(10))
+		}
+	})
+	hrow(func() {
+		ui.Show(func() bool { return !a.syncRunningSig.Get() }, func() {
+			btn("检测同步 (预览)", func() { a.triggerSync(true) }, 30)
+			pbtn("立即执行同步", func() { a.triggerSync(false) }, 30)
+		})
+		btn("关闭", closeSync, 30)
+	}, s.Justify(s.End), s.Gap(8), s.Margin(6, 0, 0, 0))
+}
+
+func (a *app) fileListDialog(panel ui.Element) {
+	panel.Style(stModalCard, s.Width(900), s.MaxHeight(s.Percent(88)), s.Gap(12))
+	qSig, onlySig, selSig := ui.NewSignal(a.fileListQuery), ui.NewSignal(a.fileListOnlyPart), ui.NewSignal("")
+	hrow(func() {
+		vcol(func() {
+			ui.Text("数据手册文件列表").Style(stTitle)
+			ui.Text(func() string { _ = a.pdfVerSig.Get(); return a.fileLibraryMeta() }).Style(stSub, s.SingleLine(true))
+		}, s.Gap(2), s.Grow(1))
+		iconBtn("x", "关闭", func() { a.fileListOpenSig.Set(false) })
+	}, s.Align(s.Center))
+	ui.Divider().Style(s.Background(cBorderSubtle))
+	hrow(func() {
+		ui.SearchField(qSig).Placeholder("按文件名、零件号或目录搜索").Label("搜索手册文件").OnChange(func() { a.fileListQuery = qSig.Peek(); a.refreshFileListDisplay() }).Style(s.Grow(1))
+		ui.Checkbox(onlySig, "仅当前器件").OnChange(func() { a.fileListOnlyPart = onlySig.Peek(); a.refreshFileListDisplay() })
+		ui.PrimaryButton("同步文件列表").Disabled(func() bool { _ = a.pdfVerSig.Get(); return a.fileListSyncingSig.Get() || a.pdfScanner.Scanning() }).OnClick(a.syncFileListAsync).Style(s.Height(30))
+		ui.Button("重建索引").Disabled(func() bool { _ = a.pdfVerSig.Get(); return a.pdfScanner.Scanning() }).OnClick(func() { a.scanDatasheetsAsync(true) }).Style(s.Height(30))
+	}, s.Gap(8), s.Align(s.Center))
+	ui.Show(func() bool { return a.fileListStatusSig.Get() != "" }, func() {
+		ui.Text(a.fileListStatusSig).Style(s.FontSize(10.5), s.Padding(5, 9), s.Radius(4), s.Wrap(true),
+			s.TextColor(func() s.Color {
+				if strings.Contains(a.fileListStatusSig.Get(), "失败") {
+					return cDangerText
+				}
+				return cTextFaint
+			}),
+			s.Background(func() s.Color {
+				if strings.Contains(a.fileListStatusSig.Get(), "失败") {
+					return cDangerBg
+				}
+				return cSurface
+			}))
+	})
+	hrow(func() {
+		ui.Text("文件名").Style(stColHdr, s.Grow(1))
+		ui.Text("大小").Style(stColHdr, s.Width(74))
+		ui.Text("修改时间").Style(stColHdr, s.Width(126))
+		ui.Text("操作").Style(stColHdr, s.Width(96))
+	}, s.Height(30), s.Padding(0, 12), s.Gap(10), s.Align(s.Center), s.Background(cMainBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(cBorder))
+	ui.Show(func() bool { return len(a.fileListRowsSig.Get()) == 0 }, func() {
+		emptyState("search", "没有匹配的手册文件", "检查手册根目录设置，或点击“重建索引”重新扫描本地与网络共享目录。")
+	}, func() {
+		ui.List(a.fileListRowsSig, func(r fileRow) string {
+			if r.header {
+				return "h:" + r.dir
+			}
+			return "f:" + r.file.FullPath
+		}, a.fileListRowView).Select(selSig).Header(func(r fileRow) bool { return r.header }).
+			RowLabel(func(r fileRow) string {
+				if r.header {
+					return r.dir
+				}
+				return r.file.Name
+			}).OnActivate(func(r fileRow) {
+			if !r.header {
+				a.openPDFInDefault(r.file.FullPath)
+			}
+		}).RowWidth(812).Label("数据手册文件列表").Style(s.Grow(1), s.MinHeight(320))
+	})
+	hrow(func() {
+		ui.Text(func() string {
+			return fmt.Sprintf("共 %s 份文件 · %d 个文件夹", formatInt(a.fileListCountSig.Get()), a.fileListDirCntSig.Get())
+		}).Style(s.FontSize(10.5), s.TextColor(cTextFaint))
+		ui.Spacer()
+		ui.Text("按文件大小去重的相同手册仅显示一份；此列表包含全部物理文件。").Style(stMeta)
+	}, s.Align(s.Center), s.Gap(8))
+}
+
+func (a *app) fileListRowView(r fileRow, row ui.ListRow) {
+	if r.header {
+		hrow(func() {
+			if ic := icon("folder-open"); ic != nil {
+				ui.Icon(ic).Style(s.FontSize(12), s.TextColor(cTextFaint))
+			}
+			ui.Text(r.dir).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(cTextFaint), s.Grow(1), s.SingleLine(true))
+			ui.Textf("%d 份", r.count).Style(stMeta)
+		}, s.Height(30), s.Padding(0, 12), s.Gap(7), s.Align(s.Center), s.Background(cSurface), s.BorderWidth(1, 0, 1, 0), s.BorderColor(cBorderSubtle))
+		return
+	}
+	f := r.file
+	hrow(func() {
+		vcol(func() {
+			ui.Text(f.Name).Style(s.FontSize(11.5), s.TextColor(cText), s.SingleLine(true))
+			ui.Text(f.Dir).Style(stMeta)
+		}, s.Grow(1), s.MinWidth(0), s.Gap(1), s.Justify(s.Center))
+		ui.Text(formatFileSize(f.Size)).Style(s.FontSize(10.5), s.TextColor(cTextMuted), s.Width(74), s.SingleLine(true))
+		ui.Text(formatModTime(f.ModTime)).Style(s.FontSize(10.5), s.TextColor(cTextMuted), s.Width(126), s.SingleLine(true))
+		hrow(func() {
+			accentLink("打开", func() { a.openPDFInDefault(f.FullPath) })
+			accentLink("定位", func() { revealPDF(f.FullPath) })
+		}, s.Width(96), s.Gap(10), s.Align(s.Center))
+	}, s.Height(36), s.Padding(0, 12), s.Gap(10), s.Align(s.Center), s.Background(func() s.Color {
+		if row.Selected() {
+			return cRowSelected
+		}
+		if row.Index()%2 == 0 {
+			return cRowOdd
+		}
+		return cRowEven
+	}), s.Hover(s.Background(cRowHover)))
+}
+
+func (a *app) copyText(val string) {
+	if a.uiCtx != nil {
+		a.uiCtx.WriteClipboard(val)
+		a.uiCtx.Toast("已复制：" + val)
+	}
+}
+
+func (a *app) copyOnDbl(el ui.Element, val string) {
+	if val != "" {
+		el.OnPointer(func(e ui.PointerEvent) {
+			if e.Kind == ui.PointerPress && e.Button == 0 && e.Clicks == 2 {
+				a.copyText(val)
+			}
 		})
 	}
 }
 
-// categoryList returns the distinct categories of the loaded parts, by name.
 func (a *app) categoryList() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, p := range a.parts {
-		if p.Category == "" || seen[p.Category] {
-			continue
+		if p.Category != "" && !seen[p.Category] {
+			seen[p.Category] = true
+			out = append(out, p.Category)
 		}
-		seen[p.Category] = true
-		out = append(out, p.Category)
 	}
 	slices.SortFunc(out, func(x, y string) int {
 		return strings.Compare(strings.ToLower(categoryName(x)), strings.ToLower(categoryName(y)))
@@ -681,7 +1319,6 @@ func (a *app) categoryList() []string {
 	return out
 }
 
-// manufacturerList returns the distinct manufacturers, most common first.
 func (a *app) manufacturerList() []string {
 	counts := map[string]int{}
 	for _, p := range a.parts {
@@ -700,1257 +1337,4 @@ func (a *app) manufacturerList() []string {
 		return strings.Compare(strings.ToLower(x), strings.ToLower(y))
 	})
 	return out
-}
-
-// tableColumn is a sortable column of the result table: its header, the sort
-// mode it sets, and the width the rows reserve for it. A zero width means the
-// column grows to fill what the others leave.
-type tableColumn struct {
-	label string
-	mode  SortMode
-	width float32
-}
-
-var resultColumns = []tableColumn{
-	{"零件号", SortBHS, 98},
-	{"元件名称", SortName, 0},
-	{"型号 / 规格", SortSpec, 122},
-	{"品牌 / 供应商", SortManufacturer, 82},
-	{"工作表", SortSourceOrder, 92},
-	{"手册", "", 48},
-	{"状态", "", 56},
-}
-
-// columnSpacing is the gap between table columns, shared by the header and
-// body so the two stay aligned.
-const columnSpacing float32 = 8
-
-// tableHeader is the drawing's column rule: one hairline above the figures,
-// titles in the same size as the body, set apart by weight and colour only.
-func (a *app) tableHeader(c *ui.Context, pal *Palette) ui.Element {
-	return ui.Row(c.Key("table-header")).Height(sf(32)).Padding(0, 20).
-		Gap(columnSpacing).AlignItems(ui.Center).Clip().
-		BorderWidth(1, 0, 1, 0).BorderColor(pal.BorderSubtle).
-		Background(pal.MainBg).Children(func() {
-		for _, col := range resultColumns {
-			if col.mode != "" {
-				a.sortColumnHeader(c, col, pal)
-				continue
-			}
-			t := ui.Text(c, col.label).FontSize(sf(10.5)).FontWeight(600).
-				TextColor(pal.TextFaint).SingleLine()
-			if col.width == 0 {
-				t.Grow(1)
-			} else {
-				t.Width(col.width)
-			}
-			if col.label == "手册" || col.label == "状态" {
-				t.TextAlign(ui.Center)
-			}
-		}
-	})
-}
-
-// sortColumnHeader draws one title; clicking sorts by it and a second click
-// reverses the order. Only the active column shows an arrow, which keeps the
-// header from reading as seven controls.
-func (a *app) sortColumnHeader(c *ui.Context, col tableColumn, pal *Palette) {
-	active := sortModeFromLabel(a.sortLabel) == col.mode
-	// The box is sized like the row cells so header and body line up; the
-	// active state changes only the colours.
-	box := ui.Row(c).Height(26).AlignItems(ui.Center).Shrink(0)
-	if col.width == 0 {
-		box.Grow(1).MinWidth(130)
-	} else {
-		box.Width(col.width)
-	}
-	box.Children(func() {
-		h := ui.ButtonBase(c.Key("col:"+col.label)).Height(sf(24)).Padding(0, 0).
-			Radius(0).AlignItems(ui.Center).Justify(ui.Start).
-			Label("按 " + col.label + " 排序")
-		textColor := pal.TextFaint
-		if active {
-			textColor = pal.Text
-		} else if h.Hovered() {
-			textColor = pal.TextMuted
-		}
-		h.Children(func() {
-			ui.Text(c, col.label).FontSize(sf(10.5)).FontWeight(600).
-				TextColor(textColor).SingleLine()
-			if active {
-				iconName := "arrow-up"
-				if a.sortDesc {
-					iconName = "arrow-down"
-				}
-				if ic := icon(iconName); ic != nil {
-					ui.Icon(c, ic).FontSize(sf(9)).TextColor(textColor).Margin(3, 0, 0, 0)
-				}
-			}
-		})
-		if h.Clicked() {
-			if a.sortLabel == col.label {
-				a.setSortDesc(!a.sortDesc)
-			} else {
-				a.setSort(col.label)
-			}
-		}
-	})
-}
-
-func (a *app) renderResultList(c *ui.Context, pal *Palette) ui.Element {
-	a.resultList.Selected = &a.resultSel
-	a.resultList.Key = func(i int) any { return a.results[i].ID }
-	a.resultList.Label = func(i int) string {
-		p := a.results[i]
-		return p.BHSNo + " " + p.Name()
-	}
-	list := ui.List(c.Key("table-list"), &a.resultList, len(a.results)).Grow(1).
-		RowWidth(706).Rows(func(row ui.ListRow) { a.resultRow(row, pal) }).Label("器件列表")
-	if list.Changed() {
-		a.inspectorOpen = true
-		a.detailScroll.Y = 0
-	}
-	if list.Submitted() {
-		a.openEdit()
-	}
-	return list
-}
-
-func (a *app) resultRow(row ui.ListRow, pal *Palette) {
-	c := row.Context
-	p := a.results[row.Index]
-	selected := row.Selected()
-	background := pal.RowEven
-	if row.Index%2 == 1 {
-		background = pal.RowOdd
-	}
-	if selected {
-		background = pal.RowSelected
-	}
-	r := ui.Row(c.Key(fmt.Sprintf("result:%d", p.ID))).Height(sf(38)).
-		Padding(0, 20).Gap(columnSpacing).AlignItems(ui.Center).
-		Background(background)
-	if selected {
-		// The chosen row takes a solid rule in the margin, painted over the
-		// row's edge so the cells never shift.
-		rule := pal.Accent
-		r.DrawOver(func(p *ui.Painter, rect ui.Rect) {
-			p.Fill(ui.Rect{X: rect.X, Y: rect.Y, W: 2, H: rect.H}, rule, 0)
-		})
-	}
-	if !selected && r.Hovered() {
-		r.Background(pal.RowHover)
-	}
-	r.Children(func() {
-		bhs := p.BHSNo
-		if bhs == "" {
-			bhs = "未编号"
-		}
-		bhsText := ui.Text(c, bhs).FontFeatures("tnum").FontSize(sf(11.5)).FontWeight(600).
-			TextColor(pal.Text).Width(98).SingleLine()
-		if p.Status == "obsolete" {
-			bhsText.TextColor(pal.TextMuted)
-		}
-
-		ui.Row(c).Grow(1).MinWidth(120).Gap(8).AlignItems(ui.Center).Clip().Children(func() {
-			nameColor := pal.Text
-			if p.Discontinued {
-				nameColor = pal.TextMuted
-			}
-			ui.Text(c, p.Name()).FontSize(sf(12)).FontWeight(500).
-				TextColor(nameColor).Shrink(1).SingleLine()
-		})
-
-		ui.Text(c, valueOr(p.Spec, "—")).FontSize(sf(11.5)).
-			TextColor(pal.TextMuted).Width(122).SingleLine()
-
-		ui.Text(c, valueOr(p.Manufacturer, "—")).FontSize(sf(11.5)).
-			TextColor(pal.TextMuted).Width(82).SingleLine()
-
-		ui.Text(c, p.SourceLabel()).FontSize(sf(10.5)).
-			TextColor(pal.TextFaint).Width(92).SingleLine()
-
-		ui.Row(c).Width(48).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-			pdfs := a.pdfScanner.FindForBHS(p.BHSNo)
-			if len(pdfs) == 0 {
-				ui.Text(c, "—").FontSize(sf(10.5)).TextColor(pal.TextFaint)
-				return
-			}
-			b := ui.ButtonBase(c.Key(fmt.Sprintf("pdf-count:%d", p.ID))).Height(sf(22)).
-				Padding(0, 4).Radius(uiRadius).AlignItems(ui.Center).Label("查看数据手册")
-			b.Children(func() {
-				ui.Textf(c, "%d", len(pdfs)).FontSize(sf(10.5)).FontWeight(600).
-					FontFeatures("tnum").TextColor(pal.Accent)
-			})
-			if b.Hovered() {
-				b.Background(pal.AccentCyanBg)
-			}
-			if b.Clicked() {
-				a.resultSel = row.Index
-				a.inspectorOpen = true
-				a.detailScroll.Y = 0
-				if len(pdfs) == 1 {
-					if err := a.OpenDatasheetPDF(pdfs[0].FullPath); err != nil {
-						c.Toast("打开 PDF 失败: " + err.Error())
-					}
-				} else {
-					c.Toast(fmt.Sprintf("%s 有 %d 份数据手册，见右侧详情", p.BHSNo, len(pdfs)))
-				}
-			}
-		})
-
-		ui.Row(c).Width(56).Justify(ui.Center).Children(func() {
-			statusIndicator(c, p.Status, a.lightTheme)
-		})
-	})
-}
-
-func (a *app) emptyResults(c *ui.Context, pal *Palette) {
-	emptyStateView(c, "search", "没有找到匹配的器件",
-		"换个关键词试试，或从左侧选择其他原表分类。", pal)
-}
-
-// detailVisible reports whether the detail pane takes room: the pinned
-// setting keeps it there, otherwise it appears with a selection.
-func (a *app) detailVisible() bool {
-	if a.cfg.DetailPinned {
-		return true
-	}
-	return a.inspectorOpen && a.selectedPart() != nil
-}
-
-func (a *app) detailPanel(c *ui.Context, pal *Palette) {
-	p := a.selectedPart()
-	if p == nil {
-		a.detailPlaceholder(c, pal)
-		return
-	}
-	ui.Column(c).Width(336).Shrink(0).FillHeight().
-		Background(pal.SidebarBg).
-		BorderWidth(0, 0, 0, 1).BorderColor(pal.Border).
-		Children(func() {
-			a.detailHeader(c, p, pal)
-			ui.Divider(c).Background(pal.BorderSubtle)
-			ui.Scroll(c).TrackScroll(&a.detailScroll).Grow(1).Selectable().
-				Padding(14, 18, 24, 18).Gap(14).Children(func() {
-				a.datasheetCard(c, p, pal)
-				a.sourceCard(c, p, pal)
-				a.detailSection(c, "规格", [][2]string{
-					{"型号", p.Spec},
-					{"品牌", p.Manufacturer},
-					{"订货号", p.OrderNo},
-					{"单位", p.Unit},
-					{"属性", p.Dispo},
-				}, pal)
-				a.detailSection(c, "分类与机型", [][2]string{
-					{"类别", categoryName(p.Category)},
-					{"子类别", p.Subcategory},
-					{"机型 / 功能", p.Machine},
-					{"认证", p.Cert},
-					{"WHR 进口", p.ImportFlag},
-				}, pal)
-				a.detailSection(c, "替代与关联", [][2]string{
-					{"CN 零件号", p.CNPartNo},
-					{"DongAn 外包号", p.DonganPartNo},
-					{"S 零件号", p.SPartNo},
-				}, pal)
-				a.alternateLinks(c, p, pal)
-				a.detailSection(c, "库存与供货", [][2]string{
-					{"价格", p.Price},
-					{"备件级别", p.SpareLevel},
-					{"当前库存", p.Stock},
-					{"安全库存", p.SafetyStock},
-					{"协议库存", p.ProtocolStock},
-					{"起订量 MOQ", p.MOQ},
-					{"货期", p.Delivery},
-					{"SLOB", p.SLOB},
-				}, pal)
-				if p.Remark != "" {
-					a.detailSection(c, "备注", [][2]string{{"说明", p.Remark}}, pal)
-				}
-				ui.Column(c).Gap(3).Padding(0, 0, 8, 0).Children(func() {
-					ui.Textf(c, "记录 #%d · 更新于 %s", p.ID, valueOr(formatImportedAt(p.UpdatedAt), "—")).
-						FontSize(sf(10)).TextColor(pal.TextFaint).Wrap()
-				})
-			})
-		})
-}
-
-// copyOnDouble copies a value when its selectable element is double
-// clicked. The element keeps its own styling; only the gesture is added.
-func copyOnDouble(c *ui.Context, value string, el ui.Element, toast func(string)) {
-	if el.DoubleClicked() {
-		c.Services().WriteClipboard(value)
-		toast("已复制：" + value)
-	}
-}
-
-// copyableText shows a value the user can drag to select, and copies the
-// whole value on a double click: selecting a part number or a specification
-// and pasting it is the common move in a parts library, so it takes one
-// gesture instead of two.
-func (a *app) copyableText(c *ui.Context, value string, size float32, color ui.Color, toast func(string)) {
-	t := ui.Text(c, value).FontSize(sf(size)).TextColor(color).Grow(1).Wrap().Selectable()
-	if t.DoubleClicked() {
-		c.Services().WriteClipboard(value)
-		toast("已复制：" + value)
-	}
-}
-
-// alternateLinks shows the replacement part numbers as links: in the
-// production sheets the 二手零件号 / 关联零件号 column names the current part
-// that replaces this row, so a click jumps to that part in the same table.
-func (a *app) alternateLinks(c *ui.Context, p *Part, pal *Palette) {
-	links := []struct {
-		label string
-		value string
-	}{
-		{"旧零件号 / G No.", p.AlternateNo},
-		{"二手 / 关联零件号", p.RelatedPart},
-	}
-	hasAny := false
-	for _, l := range links {
-		if strings.TrimSpace(l.value) != "" {
-			hasAny = true
-			break
-		}
-	}
-	if !hasAny {
-		return
-	}
-	ui.Column(c).Gap(6).Children(func() {
-		sectionLabel(c, "替代零件", pal)
-		ui.Column(c).Children(func() {
-			for _, l := range links {
-				value := strings.TrimSpace(l.value)
-				if value == "" {
-					continue
-				}
-				link := l
-				ui.Row(c).AlignItems(ui.Start).Gap(10).Padding(4, 0).Children(func() {
-					ui.Text(c, link.label).FontSize(sf(10.5)).TextColor(pal.TextFaint).
-						Width(96).Shrink(0)
-					// Split on separators so several numbers each act as a
-					// link, and any text stays readable.
-					ui.Row(c).Grow(1).Gap(8).Children(func() {
-						for _, token := range splitPartNumbers(value) {
-							a.partLink(c, token, pal)
-						}
-					})
-				})
-			}
-		})
-	})
-}
-
-// partLink jumps to the part a number names, or copies the number when the
-// library has no such part (a loss-machine number, say).
-func (a *app) partLink(c *ui.Context, number string, pal *Palette) {
-	number = strings.TrimSpace(number)
-	if number == "" {
-		return
-	}
-	if strings.TrimSpace(number) == "" || !looksLikePartNumber(number) {
-		ui.Text(c, number).FontSize(sf(11.5)).TextColor(pal.Text).Wrap().Selectable()
-		return
-	}
-	key := "part-link:" + number
-	if b := accentLink(c, key, number, pal); b.Clicked() {
-		if a.jumpToPart(number) {
-			return
-		}
-		c.Services().WriteClipboard(number)
-		c.Toast("库中没有 " + number + "，已复制该零件号")
-	}
-}
-
-// detailPlaceholder fills the detail pane while nothing is chosen, so the
-// pane keeps its width and the table does not jump on every selection.
-func (a *app) detailPlaceholder(c *ui.Context, pal *Palette) {
-	ui.Column(c).Width(336).Shrink(0).FillHeight().
-		Background(pal.SidebarBg).
-		BorderWidth(0, 0, 0, 1).BorderColor(pal.Border).
-		Children(func() {
-			ui.Row(c).Padding(14, 18).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "器件详情").FontSize(sf(12)).FontWeight(600).TextColor(pal.TextMuted)
-				ui.Spacer(c)
-				if closeBtn := iconButton(c, "x", "隐藏详情栏", pal); closeBtn.Clicked() {
-					a.inspectorOpen = false
-					a.cfg.DetailPinned = false
-					_ = saveConfig(a.exeDir, a.cfg)
-				}
-			})
-			ui.Column(c).Grow(1).Center().Gap(8).Padding(24).Children(func() {
-				if ic := icon("info"); ic != nil {
-					ui.Icon(c, ic).FontSize(sf(22)).TextColor(pal.TextFaint)
-				}
-				ui.Text(c, "选择一个器件").FontSize(sf(12.5)).FontWeight(500).TextColor(pal.TextMuted)
-				ui.Text(c, "点击列表中的任意一行，规格、来源与手册会显示在这里。").
-					FontSize(sf(11)).TextColor(pal.TextFaint).TextAlign(ui.Center).Wrap()
-			})
-		})
-}
-
-func (a *app) detailHeader(c *ui.Context, p *Part, pal *Palette) {
-	ui.Column(c).Gap(8).Padding(14, 18, 14, 18).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			statusIndicator(c, p.Status, a.lightTheme)
-			ui.Spacer(c)
-			if copyBtn := iconButton(c, "copy", "复制零件号", pal); copyBtn.Clicked() && p.BHSNo != "" {
-				c.Services().WriteClipboard(p.BHSNo)
-				c.Toast("已复制 " + p.BHSNo)
-			}
-			if closeBtn := iconButton(c, "x", "收起详情", pal); closeBtn.Clicked() {
-				a.inspectorOpen = false
-			}
-		})
-		ui.Column(c).Gap(2).Selectable().Children(func() {
-			bhsText := ui.Text(c, valueOr(p.BHSNo, "未编号")).FontSize(sf(19)).FontWeight(600).
-				Font("monospace").LetterSpacing(-0.3).TextColor(pal.Text).SingleLine().Selectable()
-			copyOnDouble(c, p.BHSNo, bhsText, c.Toast)
-			nameText := ui.Text(c, p.Name()).FontSize(sf(13)).FontWeight(500).TextColor(pal.Text).Wrap().Selectable()
-			copyOnDouble(c, p.Name(), nameText, c.Toast)
-			if p.SecondaryName() != "" {
-				ui.Text(c, p.SecondaryName()).FontSize(sf(11)).TextColor(pal.TextFaint).Wrap()
-			}
-			line := p.Spec
-			if p.Manufacturer != "" {
-				if line != "" {
-					line += " · "
-				}
-				line += p.Manufacturer
-			}
-			if line != "" {
-				ui.Text(c, line).FontSize(sf(11)).TextColor(pal.TextMuted).SingleLine()
-			}
-		})
-		ui.Row(c).Gap(8).Margin(2, 0, 0, 0).Children(func() {
-			edit := ui.ButtonBase(c.Key("btn:edit-part")).Height(28).Padding(0, 12).
-				Radius(6).Background(pal.Accent).AlignItems(ui.Center)
-			if edit.Hovered() {
-				edit.Background(pal.AccentHover)
-			}
-			edit.Children(func() {
-				ui.Text(c, "修改器件").FontSize(sf(11.5)).FontWeight(600).TextColor(pal.AccentText)
-			})
-			if edit.Clicked() {
-				a.openEdit()
-			}
-			if p.SourceFile != "" {
-				if loc := quietButton(c, "btn:locate-source", "在分类中定位", "folder-open", pal); loc.Clicked() {
-					a.showPartSource(p)
-				}
-			}
-		})
-	})
-}
-
-// sourceCard is the workbook origin: where this row came from and how to
-// reach it again.
-func (a *app) sourceCard(c *ui.Context, p *Part, pal *Palette) {
-	if p.SourceFile == "" {
-		ui.Column(c).Gap(4).Children(func() {
-			sectionLabel(c, "来源", pal)
-			ui.Text(c, "手动维护记录（未关联原表）").FontSize(sf(11)).TextColor(pal.TextMuted).Wrap()
-		})
-		return
-	}
-	book := a.bookByFile(p.SourceFile)
-	ui.Column(c).Gap(6).Children(func() {
-		sectionLabel(c, "来源", pal)
-		ui.Column(c).Gap(3).Selectable().Children(func() {
-			fileText := ui.Text(c, p.SourceFile).FontSize(sf(11.5)).FontWeight(500).TextColor(pal.Text).Wrap().Selectable()
-			copyOnDouble(c, p.SourceFile, fileText, c.Toast)
-			sheetLabel := p.SourceSheet
-			if sheetLabel == "" {
-				sheetLabel = p.Subcategory
-			}
-			if p.SourceRow > 0 {
-				sheetLabel = fmt.Sprintf("%s · 第 %d 行", sheetLabel, p.SourceRow)
-			}
-			metaText(c, sheetLabel, pal)
-		})
-		ui.Row(c).Gap(10).Margin(2, 0, 0, 0).Children(func() {
-			if openExcel := accentLink(c, "btn:open-excel-part", "打开本地副本", pal); openExcel.Clicked() {
-				a.openExcelFile(c, p.SourceFile)
-			}
-			if locate := accentLink(c, "btn:locate-excel-file", "定位副本", pal); locate.Clicked() {
-				a.locateExcelFile(c, p.SourceFile)
-			}
-			if book != nil && len(book.Sheets) > 1 {
-				if cbtn := accentLink(c, "btn:switch-sheet", "下一个工作表", pal); cbtn.Clicked() {
-					a.cycleSheet(book)
-				}
-			}
-		})
-	})
-}
-
-func (a *app) cycleSheet(book *WorkbookInfo) {
-	for i, sheet := range book.Sheets {
-		if sheet.Name == a.selectedSheet() {
-			a.sheetSel = (i + 1) % len(book.Sheets)
-			a.refreshResults(0)
-			return
-		}
-	}
-	if len(book.Sheets) > 0 {
-		a.sheetSel = 0
-		a.refreshResults(0)
-	}
-}
-
-// detailSection renders a group of label/value pairs only when it holds a
-// value, so an empty field never leaves a blank row behind.
-func (a *app) detailSection(c *ui.Context, title string, fields [][2]string, pal *Palette) {
-	hasValue := false
-	for _, field := range fields {
-		if strings.TrimSpace(field[1]) != "" {
-			hasValue = true
-			break
-		}
-	}
-	if !hasValue {
-		return
-	}
-	ui.Column(c).Gap(6).Children(func() {
-		sectionLabel(c, title, pal)
-		ui.Column(c).Children(func() {
-			for _, field := range fields {
-				if strings.TrimSpace(field[1]) == "" {
-					continue
-				}
-				ui.Row(c).AlignItems(ui.Start).Gap(10).Padding(4, 0).Children(func() {
-					ui.Text(c, field[0]).FontSize(sf(10.5)).TextColor(pal.TextFaint).
-						Width(96).Shrink(0)
-					a.copyableText(c, field[1], 11.5, pal.Text, c.Toast)
-				})
-			}
-		})
-	})
-}
-
-func (a *app) statusBar(c *ui.Context, pal *Palette) {
-	ui.Row(c).Height(28).Padding(0, 20).Gap(10).AlignItems(ui.Center).
-		BorderWidth(1, 0, 0, 0).BorderColor(pal.BorderSubtle).
-		Background(pal.StatusBarBg).Children(func() {
-		ui.Box(c).Size(6, 6).Radius(3).Background(pal.Success)
-		ui.Text(c, "已连接数据库").FontSize(sf(10.5)).TextColor(pal.TextMuted).SingleLine()
-		ui.Text(c, "共 "+formatInt(a.summary.Total)+" 件器件").
-			FontSize(sf(10.5)).TextColor(pal.TextFaint).SingleLine()
-		if n := a.pdfScanner.Count(); n > 0 {
-			ui.Textf(c, "手册库 %s 份", formatInt(n)).
-				FontSize(sf(10.5)).TextColor(pal.TextFaint).SingleLine()
-		}
-		if a.filterActive() {
-			ui.Textf(c, "当前筛选显示 %s 件", formatInt(len(a.results))).
-				FontSize(sf(10.5)).TextColor(pal.Accent).SingleLine()
-		}
-		ui.Spacer(c)
-		ui.Text(c, "Ctrl+F 搜索 · 双击行修改").
-			FontSize(sf(10)).TextColor(pal.TextFaint).SingleLine().Selectable()
-	})
-}
-
-func (a *app) form(c *ui.Context, pal *Palette) {
-	ui.Column(c).Width(660).Padding(20, 24).Gap(14).Radius(10).Selectable().
-		Background(pal.MainBg).Border(1, pal.BorderStrong).
-		Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.35)).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				title := "新增器件"
-				if a.editing {
-					title = "修改器件"
-				}
-				ui.Text(c, title).FontSize(sf(17)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "填写参数并保存到本地器件库。").FontSize(sf(11.5)).TextColor(pal.TextMuted).Selectable()
-			})
-			closeBtn := iconButton(c, "x", "关闭", pal)
-			if closeBtn.Clicked() {
-				a.formOpen = false
-				a.formError = ""
-			}
-		})
-		ui.Divider(c).Background(pal.BorderSubtle)
-		ui.Grid(c).Columns(2).GapX(14).GapY(7).Children(func() {
-			a.formField(c, "零件号 *", func() {
-				ui.TextInput(c, &a.draft.BHSNo).AutoFocus()
-			})
-			a.formField(c, "类别 *", func() {
-				ui.TextInput(c, &a.draft.Category)
-			})
-			a.formField(c, "中文名称", func() {
-				ui.TextInput(c, &a.draft.DescriptionCN)
-			})
-			a.formField(c, "英文名称", func() {
-				ui.TextInput(c, &a.draft.DescriptionEN)
-			})
-			a.formField(c, "型号 / 规格", func() {
-				ui.TextInput(c, &a.draft.Spec)
-			})
-			a.formField(c, "品牌 / 供应商", func() {
-				ui.TextInput(c, &a.draft.Manufacturer)
-			})
-			a.formField(c, "订货号", func() {
-				ui.TextInput(c, &a.draft.OrderNo)
-			})
-			a.formField(c, "单位", func() {
-				ui.TextInput(c, &a.draft.Unit)
-			})
-			a.formField(c, "属性 / Dispo", func() {
-				ui.TextInput(c, &a.draft.Dispo)
-			})
-			a.formField(c, "认证", func() {
-				ui.TextInput(c, &a.draft.Cert)
-			})
-			a.formField(c, "机型 / 功能", func() {
-				ui.TextInput(c, &a.draft.Machine)
-			})
-			a.formField(c, "状态", func() {
-				ui.Select(c, &a.formStatus, []string{"有效", "停用", "历史"})
-			})
-			ui.Field(c, "备注", func() {
-				ui.TextArea(c, &a.draft.Remark).Lines(2, 2)
-			}).ColumnSpan(2)
-		})
-		if dupes := a.duplicateDraftCount(); dupes > 0 {
-			ui.Textf(c, "另有 %d 条相同零件号的记录；保存后它们都会保留。", dupes).
-				FontSize(sf(10.5)).TextColor(pal.WarningText)
-		}
-		if a.formError != "" {
-			ui.Text(c, a.formError).FontSize(sf(11)).TextColor(pal.DangerText).
-				Padding(5, 8).Radius(4).Background(pal.Danger.Alpha(0.12))
-		}
-		ui.Row(c).Justify(ui.End).Gap(8).Margin(8, 0, 0, 0).Children(func() {
-			if ui.Button(c, "取消").Height(30).Clicked() {
-				a.formOpen = false
-				a.formError = ""
-			}
-			if ui.PrimaryButton(c, "保存").Height(30).Clicked() {
-				a.saveDraft(c)
-			}
-		})
-	})
-}
-
-func (a *app) formField(c *ui.Context, label string, control func()) {
-	ui.Field(c, label, control).Grow(1)
-}
-
-func (a *app) bookByFile(file string) *WorkbookInfo {
-	for i := range a.books {
-		if a.books[i].SourceFile == file {
-			return &a.books[i]
-		}
-	}
-	return nil
-}
-
-func statusLabel(status string) string {
-	if label := statusLabels[status]; label != "" {
-		return label
-	}
-	return "有效"
-}
-
-func sourceOrigin(p *Part) string {
-	if p.SourceFile == "" {
-		return "手动维护"
-	}
-	if p.Origin == "manual" {
-		return "手动维护 (归档于原表)"
-	}
-	return "Excel 导入"
-}
-
-func shortFilename(file string) string {
-	value := strings.TrimSuffix(file, ".xlsx")
-	value = strings.TrimSuffix(value, ".xls")
-	value = strings.TrimPrefix(value, "Master E-list_")
-	return value
-}
-
-func valueOr(value, fallback string) string {
-	if strings.TrimSpace(value) == "" {
-		return fallback
-	}
-	return value
-}
-
-func formatInt(n int) string {
-	text := fmt.Sprintf("%d", n)
-	for i := len(text) - 3; i > 0; i -= 3 {
-		text = text[:i] + "," + text[i:]
-	}
-	return text
-}
-
-func (a *app) datasheetCard(c *ui.Context, p *Part, pal *Palette) {
-	matchedPDFs := a.pdfScanner.FindForBHS(p.BHSNo)
-	hiddenDuplicates := a.pdfScanner.DedupedGroupCount(p.BHSNo)
-
-	ui.Column(c).Gap(6).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			sectionLabel(c, "数据手册", pal)
-			if len(matchedPDFs) > 0 {
-				ui.Textf(c, "%d 份", len(matchedPDFs)).FontSize(sf(10)).
-					FontWeight(600).TextColor(pal.Accent)
-			}
-			ui.Spacer(c)
-			if a.pdfScanner.Scanning() {
-				ui.Text(c, "同步中…").FontSize(sf(10)).TextColor(pal.TextFaint)
-			}
-			if listBtn := accentLink(c, "btn:pdf-filelist", "文件列表", pal); listBtn.Clicked() {
-				a.openFileList()
-			}
-		})
-
-		if len(matchedPDFs) == 0 {
-			ui.Column(c).Gap(3).Children(func() {
-				ui.Text(c, "没有匹配的手册").FontSize(sf(11.5)).TextColor(pal.TextMuted)
-				metaText(c, "文件名需包含零件号 "+valueOr(p.BHSNo, "-"), pal)
-				ui.Row(c).Gap(14).Margin(2, 0, 0, 0).Children(func() {
-					if cfg := accentLink(c, "btn:cfg-pdf-inline", "配置目录", pal); cfg.Clicked() {
-						a.openDatasheetSettings()
-					}
-					if sync := accentLink(c, "btn:sync-pdf-inline", "同步索引", pal); sync.Clicked() {
-						a.scanDatasheetsAsync(true)
-					}
-				})
-			})
-			return
-		}
-
-		ui.Column(c).Children(func() {
-			for i, pdf := range matchedPDFs {
-				a.datasheetRow(c, p, i, pdf, pal)
-			}
-		})
-		if hiddenDuplicates > 0 {
-			ui.Textf(c, "另有 %d 份同名同大小的文件按重复处理，未显示。", hiddenDuplicates).
-				FontSize(sf(10)).TextColor(pal.TextFaint).Wrap()
-		}
-	})
-}
-
-// datasheetRow is one datasheet: name, size and date, and the open/locate
-// actions. A rule between rows keeps the list readable without a card per
-// file.
-func (a *app) datasheetRow(c *ui.Context, p *Part, i int, pdf PDFFile, pal *Palette) {
-	ui.Column(c).Key(fmt.Sprintf("pdf:%s:%d", p.BHSNo, i)).Children(func() {
-		if i > 0 {
-			ui.Divider(c).Background(pal.BorderSubtle)
-		}
-		ui.Column(c).Padding(7, 0).Gap(4).Selectable().Children(func() {
-			nameText := ui.Text(c, pdf.Name).FontSize(sf(11)).FontWeight(500).
-				TextColor(pal.Text).Wrap().Selectable()
-			copyOnDouble(c, pdf.Name, nameText, c.Toast)
-			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-				metaText(c, formatFileSize(pdf.Size)+" · "+formatModTime(pdf.ModTime), pal)
-				ui.Spacer(c)
-				if open := accentLink(c, fmt.Sprintf("open:%s:%d", p.BHSNo, i), "打开", pal); open.Clicked() {
-					a.openPDFInDefault(c, pdf.FullPath)
-				}
-				if loc := accentLink(c, fmt.Sprintf("loc:%s:%d", p.BHSNo, i), "定位", pal); loc.Clicked() {
-					revealPDF(pdf.FullPath)
-				}
-			})
-		})
-	})
-}
-
-func (a *app) settingsModal(c *ui.Context, pal *Palette) {
-	ui.Column(c).Width(700).HeightPercent(86).Padding(20, 24).Gap(14).Radius(10).
-		Background(pal.MainBg).Border(1, pal.BorderStrong).
-		Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.35)).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Text(c, "设置").FontSize(sf(17)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "手册与原始表格的存放位置、状态栏和 PDF 打开方式。").
-					FontSize(sf(11.5)).TextColor(pal.TextMuted).Selectable()
-			})
-			closeBtn := iconButton(c, "x", "关闭", pal)
-			if closeBtn.Clicked() {
-				a.datasheetModalOpen = false
-			}
-		})
-		ui.Divider(c).Background(pal.BorderSubtle)
-
-		ui.Tabs(c, &a.settingsTab, "数据手册目录", "原表目录", "常规")
-
-		// The tab body scrolls: the general tab holds several groups and
-		// would otherwise run past the window.
-		ui.Scroll(c).Grow(1).Selectable().
-			Padding(0, 2, 2, 2).Children(func() {
-			ui.Column(c).Gap(12).Children(func() {
-				switch a.settingsTab {
-				case 0:
-					a.settingsDatasheetTab(c, pal)
-				case 1:
-					a.settingsExcelTab(c, pal)
-				default:
-					a.settingsGeneralTab(c, pal)
-				}
-			})
-		})
-
-		if a.datasheetStatusMsg != "" {
-			ui.Text(c, a.datasheetStatusMsg).FontSize(sf(11)).TextColor(pal.DangerText).
-				Padding(5, 8).Radius(4).Background(pal.Danger.Alpha(0.12))
-		}
-
-		ui.Row(c).Justify(ui.End).Gap(8).Margin(6, 0, 0, 0).Children(func() {
-			if a.settingsTab == 0 {
-				if ui.Button(c, "同步手册文件列表").Height(30).Clicked() {
-					a.syncFileListAsync()
-				}
-			}
-			if a.settingsTab != 2 {
-				if ui.PrimaryButton(c, "保存路径设置").Height(30).Clicked() {
-					a.saveDatasheetSettings(c)
-				}
-			}
-			if ui.Button(c, "关闭").Height(30).Clicked() {
-				a.datasheetModalOpen = false
-			}
-		})
-	})
-}
-
-func (a *app) settingsDatasheetTab(c *ui.Context, pal *Palette) {
-	ui.Field(c, "手册根目录（每行一条，含子文件夹）", func() {
-		ui.TextArea(c, &a.datasheetPathsText).Lines(4, 5)
-	})
-	ui.Text(c, `可填写本地文件夹、映射网络盘（Z:\手册）或 UNC 路径（\\server\share\pdf）。网络盘不可达时沿用上次索引。`).
-		FontSize(sf(10.5)).TextColor(pal.TextFaint).Wrap()
-
-	ui.Column(c).Gap(6).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			sectionLabel(c, "扫描状态", pal)
-			ui.Spacer(c)
-			if a.pdfScanner.Scanning() {
-				ui.Text(c, "正在扫描…").FontSize(sf(10)).TextColor(pal.Accent)
-			}
-		})
-		ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
-			statuses := a.pdfScanner.Status()
-			if len(statuses) == 0 {
-				ui.Row(c).Padding(8, 10).Children(func() {
-					ui.Text(c, "暂无已配置路径").FontSize(sf(11)).TextColor(pal.TextMuted)
-				})
-			}
-			for _, st := range statuses {
-				stCopy := st
-				ui.Row(c).AlignItems(ui.Start).Gap(9).Padding(7, 2).Children(func() {
-					if stCopy.Exists {
-						ui.Box(c).Size(6, 6).Radius(3).Background(pal.Success).Margin(2, 0, 0, 0)
-					} else {
-						ui.Box(c).Size(6, 6).Radius(3).Background(pal.Danger).Margin(2, 0, 0, 0)
-					}
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, stCopy.ConfiguredPath).FontSize(sf(11.5)).FontWeight(500).
-							TextColor(pal.Text).SingleLine()
-						statusDesc := fmt.Sprintf("%s · 含子文件夹 %s 份 PDF", stCopy.ResolvedPath, formatInt(stCopy.Count))
-						if !stCopy.Exists {
-							statusDesc = fmt.Sprintf("%s · 目录或网络盘不可用", stCopy.ResolvedPath)
-						}
-						metaText(c, statusDesc, pal)
-						if stCopy.Error != "" {
-							ui.Text(c, stCopy.Error).FontSize(sf(10)).
-								TextColor(pal.WarningText).Wrap()
-						}
-					})
-				})
-			}
-		})
-	})
-
-	ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-		ui.Textf(c, "共索引 %s 份 PDF", formatInt(a.pdfScanner.Count())).
-			FontSize(sf(11.5)).FontWeight(500).TextColor(pal.Text).SingleLine()
-		ui.Spacer(c)
-		if a.pdfScanner.FromCache() {
-			ui.Text(c, "来自本地缓存").FontSize(sf(10)).TextColor(pal.TextFaint).SingleLine()
-		}
-		if at := a.pdfScanner.ScannedAt(); !at.IsZero() {
-			metaText(c, at.Format("2006.01.02 15:04"), pal)
-		}
-	})
-}
-
-func (a *app) settingsExcelTab(c *ui.Context, pal *Palette) {
-	ui.Field(c, "原表目录（每行一条）", func() {
-		ui.TextArea(c, &a.masterlistPathsText).Lines(4, 5)
-	})
-
-	ui.Field(c, "排除的原表（每行一个文件名或完整路径，也可填目录排除其下全部原表）", func() {
-		ui.TextArea(c, &a.excelExcludeText).Lines(3, 4)
-	})
-	ui.Text(c, "排除项不参与导入，也不会下载到本地副本。").
-		FontSize(sf(10.5)).TextColor(pal.TextFaint).Wrap()
-
-	ui.Column(c).Gap(6).Children(func() {
-		ui.Text(c, "当前原表路径检测与 Excel 文件数:").FontSize(sf(10.5)).FontWeight(700).
-			LetterSpacing(0.8).TextColor(pal.TextFaint)
-		ui.Column(c).Border(1, pal.Border).Radius(6).Background(pal.Surface).
-			Dividers(1, pal.BorderSubtle).Children(func() {
-			lines := strings.Split(a.masterlistPathsText, "\n")
-			statuses := checkExcelDirStatuses(a.exeDir, lines)
-			if len(statuses) == 0 {
-				ui.Row(c).Padding(8, 10).Children(func() {
-					ui.Text(c, "暂无已配置路径").FontSize(sf(11)).TextColor(pal.TextMuted)
-				})
-			}
-			for _, st := range statuses {
-				stCopy := st
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(6, 10).Children(func() {
-					if stCopy.Exists {
-						ui.Box(c).Size(6, 6).Radius(3).Background(pal.Success)
-					} else {
-						ui.Box(c).Size(6, 6).Radius(3).Background(pal.Danger)
-					}
-					ui.Column(c).Grow(1).Gap(1).Children(func() {
-						ui.Text(c, stCopy.ConfiguredPath).FontSize(sf(11.5)).FontWeight(600).
-							TextColor(pal.Text).SingleLine()
-						statusDesc := fmt.Sprintf("-> %s (已检索到 %d 份 Excel 表格)", stCopy.ResolvedPath, stCopy.FileCount)
-						if !stCopy.Exists {
-							statusDesc = fmt.Sprintf("-> %s (目录不存在)", stCopy.ResolvedPath)
-						}
-						ui.Text(c, statusDesc).FontSize(sf(10.5)).TextColor(pal.TextMuted).SingleLine()
-					})
-				})
-			}
-		})
-	})
-}
-
-func (a *app) settingsGeneralTab(c *ui.Context, pal *Palette) {
-	sectionLabel(c, "外观与界面", pal)
-	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "外观").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "跟随系统时随 Windows 的浅色/深色设置变化，也可以固定为浅色或深色。").
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			appearance := 0
-			switch a.cfg.Theme {
-			case "light":
-				appearance = 1
-			case "dark":
-				appearance = 2
-			}
-			if seg := ui.Segmented(c, &appearance, "跟随系统", "浅色", "深色").
-				Label("外观"); seg.Changed() {
-				switch appearance {
-				case 1:
-					a.cfg.Theme = "light"
-				case 2:
-					a.cfg.Theme = "dark"
-				default:
-					a.cfg.Theme = "auto"
-				}
-				a.applyTheme()
-				_ = saveConfig(a.exeDir, a.cfg)
-			}
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "文字大小").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Textf(c, "当前 %d%%；拖动滑块或点 − / + 调整，新的字号立即生效。",
-					int(clampFontScale(a.cfg.FontScale)*100)).
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			scale := float64(clampFontScale(a.cfg.FontScale))
-			ui.Row(c).Width(200).Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				if ui.Button(c, "−").Height(26).Width(28).Clicked() {
-					a.nudgeFontScale(-0.05)
-				}
-				if slider := ui.Slider(c, &scale, 0.8, 1.5).Label("文字大小").Grow(1); slider.Changed() {
-					a.setFontScale(scale)
-				}
-				if ui.Button(c, "+").Height(26).Width(28).Clicked() {
-					a.nudgeFontScale(0.05)
-				}
-			})
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "详情栏常驻").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "没有选中器件时也保留右侧详情栏，列表宽度保持不变。").
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			on := a.cfg.DetailPinned
-			if ui.Switch(c, &on).Label("详情栏常驻").Changed() {
-				a.cfg.DetailPinned = on
-				a.inspectorOpen = on
-				_ = saveConfig(a.exeDir, a.cfg)
-			}
-		})
-	})
-
-	ui.Row(c).Margin(8, 0, 0, 0).Children(func() { sectionLabel(c, "状态栏", pal) })
-	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "常驻状态栏").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "在 Windows 通知区域显示程序图标，并可从那里唤起窗口。").
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			on := a.cfg.TrayEnabled
-			if ui.Switch(c, &on).Label("常驻状态栏").Changed() {
-				a.cfg.TrayEnabled = on
-				if !on {
-					a.cfg.CloseToTray = false
-					if a.win != nil {
-						a.win.SetSkipTaskbar(false)
-					}
-				}
-				_ = saveConfig(a.exeDir, a.cfg)
-				a.applyTraySetting()
-			}
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "关闭窗口时隐藏到状态栏").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "关闭窗口不退出程序，改从状态栏图标恢复；退出请用图标菜单的“退出”。").
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			on := a.cfg.CloseToTray
-			sw := ui.Switch(c, &on).Label("关闭窗口时隐藏到状态栏")
-			if !a.cfg.TrayEnabled {
-				sw.Disabled(true)
-			}
-			if sw.Changed() && a.cfg.TrayEnabled {
-				a.cfg.CloseToTray = on
-				_ = saveConfig(a.exeDir, a.cfg)
-			}
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(4, 2, 9, 2).Children(func() {
-			ui.Text(c, a.trayStatusLine()).FontSize(sf(10.5)).TextColor(pal.TextFaint).SingleLine()
-			ui.Spacer(c)
-			if a.trayReady {
-				ui.Text(c, "图标已创建").FontSize(sf(10)).TextColor(pal.SuccessText)
-			}
-		})
-	})
-
-	ui.Row(c).Margin(8, 0, 0, 0).Children(func() { sectionLabel(c, "原始表格", pal) })
-	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "使用密码打开原表").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "原表设置了编辑密码时，用已保存的密码通过 Excel 打开本地副本，不再弹密码框。").
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			on := a.cfg.OpenExcelPassword
-			if ui.Switch(c, &on).Label("使用密码打开原表").Changed() {
-				a.cfg.OpenExcelPassword = on
-				_ = saveConfig(a.exeDir, a.cfg)
-			}
-		})
-		ui.Row(c).Gap(8).Padding(0, 2, 9, 2).Children(func() {
-			ui.TextInput(c, &a.cfg.ExcelPassword).Password().
-				Label("原表编辑密码").Grow(1).Placeholder("原表的编辑密码")
-			if ui.Button(c, "保存").Height(28).Clicked() {
-				_ = saveConfig(a.exeDir, a.cfg)
-				c.Toast("已保存原表密码")
-			}
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "自动同步原表").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Textf(c, "每 %d 分钟把原表的最新版本下载到本地副本并导入；0 表示只在手动同步时进行。原表本身不会被修改。",
-					a.cfg.AutoSyncMinutes).
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			minutes := float64(a.cfg.AutoSyncMinutes)
-			ui.Row(c).Width(140).Shrink(0).Children(func() {
-				in := ui.NumberInput(c, &minutes, 0, 1440, 15).
-					Label("自动同步间隔（分钟）").Grow(1)
-				if in.Changed() {
-					a.cfg.AutoSyncMinutes = int(minutes)
-					_ = saveConfig(a.exeDir, a.cfg)
-					a.restartAutoSync()
-				}
-			})
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(4, 2, 9, 2).Children(func() {
-			ui.Textf(c, "本地副本目录：%s", localWorkbookDir(a.exeDir)).
-				FontSize(sf(10)).TextColor(pal.TextFaint).SingleLine().Selectable()
-			ui.Spacer(c)
-			if ui.Button(c, "打开副本目录").Height(26).Clicked() {
-				_ = shellOpenPath(localWorkbookDir(a.exeDir))
-			}
-		})
-	})
-
-	ui.Row(c).Margin(8, 0, 0, 0).Children(func() { sectionLabel(c, "数据手册", pal) })
-	ui.Column(c).Dividers(1, pal.BorderSubtle).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "以只读方式打开 PDF").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "打开数据手册时使用只读副本，避免在手册上误编辑或保存，也不会占用网络盘上的原文件。").
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			on := a.cfg.ReadOnlyPDF
-			if ui.Switch(c, &on).Label("以只读方式打开 PDF").Changed() {
-				a.cfg.ReadOnlyPDF = on
-				_ = saveConfig(a.exeDir, a.cfg)
-			}
-		})
-		ui.Row(c).Gap(8).Padding(0, 2, 9, 2).Children(func() {
-			ui.TextInput(c, &a.cfg.PDFReaderPath).Label("PDF 阅读器路径").Grow(1).
-				Placeholder(`C:\Program Files\SumatraPDF\SumatraPDF.exe`)
-			if ui.Button(c, "浏览...").Height(28).Clicked() {
-				a.browseReader()
-			}
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(10).Padding(9, 2).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "索引过期时间").FontSize(sf(12)).FontWeight(600).TextColor(pal.Text)
-				ui.Textf(c, "当前 %d 分钟；索引保存在 data\\pdf-index.json，下次启动秒开。",
-					a.cfg.PDFIndexMaxAgeMinutes).
-					FontSize(sf(10.5)).TextColor(pal.TextMuted).Wrap()
-			})
-			minutes := float64(a.cfg.PDFIndexMaxAgeMinutes)
-			ui.Row(c).Width(140).Shrink(0).Children(func() {
-				in := ui.NumberInput(c, &minutes, 0, 1440, 5).
-					Label("索引过期时间（分钟）").Grow(1)
-				if in.Changed() {
-					a.cfg.PDFIndexMaxAgeMinutes = int(minutes)
-					_ = saveConfig(a.exeDir, a.cfg)
-				}
-			})
-		})
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(4, 2, 9, 2).Children(func() {
-			ui.Text(c, a.fileLibraryMeta()).FontSize(sf(10.5)).TextColor(pal.TextMuted).SingleLine()
-			ui.Spacer(c)
-			if ui.Button(c, "重建索引").Height(26).Clicked() {
-				a.scanDatasheetsAsync(true)
-			}
-			if ui.Button(c, "手册文件列表").Height(26).Clicked() {
-				a.openFileList()
-			}
-		})
-	})
-}
-
-// browseReader asks Windows for an executable and stores its path as the
-// read-only viewer.
-func (a *app) browseReader() {
-	if a.win == nil {
-		return
-	}
-	opts := mygo.OpenDialogOptions{
-		Parent:  a.win,
-		Title:   "选择 PDF 阅读器",
-		Filters: []mygo.FileFilter{{Name: "程序 (*.exe)", Extensions: []string{"exe"}}},
-	}
-	paths, err := mygo.Dialog.Open(opts)
-	if err != nil || len(paths) == 0 {
-		return
-	}
-	a.cfg.PDFReaderPath = paths[0]
-	_ = saveConfig(a.exeDir, a.cfg)
-	a.win.Invalidate()
-}
-
-func (a *app) syncModal(c *ui.Context, pal *Palette) {
-	ui.Column(c).Width(580).Padding(20, 24).Gap(14).Radius(10).Selectable().
-		Background(pal.MainBg).Border(1, pal.BorderStrong).
-		Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.35)).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				title := "同步原表"
-				if a.syncDryRun {
-					title = "预览同步结果"
-				}
-				ui.Text(c, title).FontSize(sf(17)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "只读取原表，增量更新器件库；手工维护的记录不会被覆盖。").
-					FontSize(sf(11.5)).TextColor(pal.TextMuted).Selectable()
-			})
-			closeBtn := iconButton(c, "x", "关闭", pal)
-			if closeBtn.Clicked() {
-				a.syncModalOpen = false
-			}
-		})
-		ui.Divider(c).Background(pal.Border)
-
-		if a.syncRunning {
-			ui.Column(c).Center().Gap(10).Padding(30).Children(func() {
-				ui.Spinner(c)
-				ui.Text(c, "正在读取原表并比对器件库").FontSize(sf(13.5)).FontWeight(600).TextColor(pal.Text)
-				ui.Text(c, "识别每个工作表的表头与零件号").FontSize(sf(11)).TextColor(pal.TextMuted)
-			})
-		} else if a.syncErr != "" {
-			ui.Column(c).Padding(12).Gap(6).Radius(6).Background(pal.Danger.Alpha(0.10)).
-				Border(1, pal.Danger.Alpha(0.3)).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					if ic := icon("circle-alert"); ic != nil {
-						ui.Icon(c, ic).FontSize(sf(16)).TextColor(pal.Danger)
-					}
-					ui.Text(c, "同步过程中出现错误").FontSize(sf(13)).Bold().TextColor(pal.DangerText)
-				})
-				ui.Text(c, a.syncErr).FontSize(sf(11.5)).TextColor(pal.Text).Wrap()
-			})
-		} else if a.syncResult != nil {
-			res := a.syncResult
-			ui.Column(c).Gap(10).Children(func() {
-				ui.Column(c).Padding(10, 14).Gap(4).Radius(7).Background(pal.Surface).
-					Border(1, pal.BorderSubtle).Children(func() {
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-						if ic := icon("circle-check"); ic != nil {
-							ui.Icon(c, ic).FontSize(sf(16)).TextColor(pal.Success)
-						}
-						ui.Text(c, res.SummaryMessage).FontSize(sf(12.5)).FontWeight(600).
-							TextColor(pal.Text).Wrap()
-					})
-				})
-
-				ui.Grid(c).Columns(3).GapX(10).GapY(8).Children(func() {
-					a.syncStatBox(c, "扫描表格", fmt.Sprintf("%d 份", res.FilesScanned), pal)
-					a.syncStatBox(c, "扫描工作表", fmt.Sprintf("%d 个", res.SheetsScanned), pal)
-					a.syncStatBox(c, "新增器件", fmt.Sprintf("+%d", res.NewPartsAdded), pal)
-					a.syncStatBox(c, "更新器件", fmt.Sprintf("%d", res.UpdatedParts), pal)
-					a.syncStatBox(c, "无变化", fmt.Sprintf("%d", res.UnchangedParts), pal)
-					a.syncStatBox(c, "手工保护", fmt.Sprintf("%d", res.ManualPreserved), pal)
-				})
-
-				if len(res.Errors) > 0 {
-					ui.Column(c).Padding(8).Gap(3).Radius(6).Background(pal.Warning.Alpha(0.10)).Children(func() {
-						ui.Text(c, "部分文件读取提示:").FontSize(sf(11)).Bold().TextColor(pal.WarningText)
-						for _, e := range res.Errors {
-							ui.Text(c, "· "+e).FontSize(sf(10.5)).TextColor(pal.TextMuted)
-						}
-					})
-				}
-			})
-		}
-
-		ui.Row(c).Justify(ui.End).Gap(8).Margin(6, 0, 0, 0).Children(func() {
-			if !a.syncRunning {
-				dryBtn := ui.Button(c, "检测同步 (预览)").Height(30)
-				if dryBtn.Clicked() {
-					a.triggerSync(c, true)
-				}
-
-				syncBtn := ui.PrimaryButton(c, "立即执行同步").Height(30)
-				if syncBtn.Clicked() {
-					a.triggerSync(c, false)
-				}
-			}
-			closeBtn := ui.Button(c, "关闭").Height(30)
-			if closeBtn.Clicked() {
-				a.syncModalOpen = false
-			}
-		})
-	})
-}
-
-func (a *app) syncStatBox(c *ui.Context, label, value string, pal *Palette) {
-	ui.Column(c).Padding(9, 12).Gap(3).Radius(7).Background(pal.Surface).Children(func() {
-		ui.Text(c, label).FontSize(sf(10.5)).TextColor(pal.TextFaint).SingleLine()
-		ui.Text(c, value).FontSize(sf(14)).FontWeight(600).TextColor(pal.Text).SingleLine()
-	})
 }

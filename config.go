@@ -5,9 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
-// SortMode is how the part list is ordered.
 type SortMode string
 
 const (
@@ -17,12 +19,17 @@ const (
 	SortManufacturer SortMode = "manufacturer"
 	SortSpec         SortMode = "spec"
 	SortUpdated      SortMode = "updated"
+
+	defaultMasterlistPath         = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.2_Master list-总表`
+	defaultDatasheetA             = `D:\Knowledge\MM01\Datasheet`
+	defaultDatasheetB             = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.1_Data sheet`
+	uiRadius              float32 = 4
 )
 
 type Config struct {
 	DatasheetPaths        []string `json:"datasheet_paths"`
 	MasterlistPaths       []string `json:"masterlist_paths"`
-	Theme                 string   `json:"theme"` // "auto", "dark" or "light"
+	Theme                 string   `json:"theme"`
 	TrayEnabled           bool     `json:"tray_enabled"`
 	CloseToTray           bool     `json:"close_to_tray"`
 	ReadOnlyPDF           bool     `json:"read_only_pdf"`
@@ -33,150 +40,72 @@ type Config struct {
 	ManufacturerFilter    string   `json:"manufacturer_filter"`
 	DatasheetOnly         bool     `json:"datasheet_only"`
 	PDFIndexMaxAgeMinutes int      `json:"pdf_index_max_age_minutes"`
-	// DetailPinned keeps the detail pane visible even without a selection.
-	DetailPinned bool `json:"detail_pinned"`
-	// OpenExcelPassword asks Excel for the original workbook's edit password
-	// when it opens the local copy.
-	OpenExcelPassword bool   `json:"open_excel_password"`
-	ExcelPassword     string `json:"excel_password"`
-	// AutoSyncMinutes refreshes the local copy of the original workbooks and
-	// re-imports changes on this interval; 0 turns it off.
-	AutoSyncMinutes int `json:"auto_sync_minutes"`
-	// FontScale multiplies the UI text size: 1 is the default size.
-	FontScale float64 `json:"font_scale"`
-	// ExcludedWorkbooks lists workbook files, or folders, the sync leaves
-	// out. Each line is a file name or a full path; a folder line excludes
-	// every workbook inside it.
-	ExcludedWorkbooks []string `json:"excluded_workbooks"`
+	DetailPinned          bool     `json:"detail_pinned"`
+	OpenExcelPassword     bool     `json:"open_excel_password"`
+	ExcelPassword         string   `json:"excel_password"`
+	AutoSyncMinutes       int      `json:"auto_sync_minutes"`
+	FontScale             float64  `json:"font_scale"`
+	ExcludedWorkbooks     []string `json:"excluded_workbooks"`
 }
-
-// DefaultPaths are the folders the app ships with: the production master list
-// and datasheet libraries, used until the settings name others.
-const (
-	defaultMasterlistPath = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.2_Master list-总表`
-	defaultDatasheetA     = `D:\Knowledge\MM01\Datasheet`
-	defaultDatasheetB     = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.1_Data sheet`
-)
 
 func defaultConfig() Config {
 	return Config{
-		DatasheetPaths: []string{
-			defaultDatasheetA,
-			defaultDatasheetB,
-		},
-		MasterlistPaths: []string{
-			defaultMasterlistPath,
-		},
-		Theme:                 "auto",
-		TrayEnabled:           true,
-		CloseToTray:           true,
-		ReadOnlyPDF:           false,
-		PDFReaderPath:         "",
-		SortMode:              SortSourceOrder,
-		SortDesc:              false,
-		CategoryFilter:        "",
-		ManufacturerFilter:    "",
-		DatasheetOnly:         false,
-		PDFIndexMaxAgeMinutes: 0,
-		DetailPinned:          true,
-		OpenExcelPassword:     false,
-		ExcelPassword:         "",
-		AutoSyncMinutes:       60,
-		FontScale:             1.0,
-		ExcludedWorkbooks:     nil,
+		DatasheetPaths:  []string{defaultDatasheetA, defaultDatasheetB},
+		MasterlistPaths: []string{defaultMasterlistPath},
+		Theme:           "auto", TrayEnabled: true, CloseToTray: true,
+		SortMode: SortSourceOrder, DetailPinned: true, AutoSyncMinutes: 60, FontScale: 1.0,
 	}
-}
-
-func configPath(exeDir string) string {
-	return filepath.Join(exeDir, "config.json")
 }
 
 func loadConfig(exeDir string) Config {
 	cfg := defaultConfig()
-	data, err := os.ReadFile(configPath(exeDir))
+	data, err := os.ReadFile(filepath.Join(exeDir, "config.json"))
 	if err != nil {
 		return cfg
 	}
 	var loaded Config
-	if err := json.Unmarshal(data, &loaded); err == nil {
-		if len(loaded.DatasheetPaths) > 0 {
-			cfg.DatasheetPaths = cleanPathList(loaded.DatasheetPaths)
-		}
-		if len(loaded.MasterlistPaths) > 0 {
-			cfg.MasterlistPaths = cleanPathList(loaded.MasterlistPaths)
-		}
-		if loaded.Theme == "light" || loaded.Theme == "dark" || loaded.Theme == "auto" {
-			cfg.Theme = loaded.Theme
-		}
-		if validSortMode(loaded.SortMode) {
-			cfg.SortMode = loaded.SortMode
-		}
-		cfg.SortDesc = loaded.SortDesc
-		cfg.CategoryFilter = strings.TrimSpace(loaded.CategoryFilter)
-		cfg.ManufacturerFilter = strings.TrimSpace(loaded.ManufacturerFilter)
-		cfg.DatasheetOnly = loaded.DatasheetOnly
-		// Bools default to true when absent from an older config: JSON
-		// cannot tell "false" from "not written", so only a file that
-		// mentions the key turns them off.
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(data, &raw); err == nil {
-			if v, ok := raw["tray_enabled"]; ok {
-				_ = json.Unmarshal(v, &cfg.TrayEnabled)
+	if json.Unmarshal(data, &loaded) != nil {
+		return cfg
+	}
+	if len(loaded.DatasheetPaths) > 0 {
+		cfg.DatasheetPaths = cleanPathList(loaded.DatasheetPaths)
+	}
+	if len(loaded.MasterlistPaths) > 0 {
+		cfg.MasterlistPaths = cleanPathList(loaded.MasterlistPaths)
+	}
+	if loaded.Theme == "light" || loaded.Theme == "dark" || loaded.Theme == "auto" {
+		cfg.Theme = loaded.Theme
+	}
+	if sortModeLabel(loaded.SortMode) != "" && loaded.SortMode != "" {
+		cfg.SortMode = loaded.SortMode
+	}
+	cfg.SortDesc = loaded.SortDesc
+	cfg.CategoryFilter = strings.TrimSpace(loaded.CategoryFilter)
+	cfg.ManufacturerFilter = strings.TrimSpace(loaded.ManufacturerFilter)
+	cfg.DatasheetOnly = loaded.DatasheetOnly
+	cfg.PDFReaderPath = strings.TrimSpace(loaded.PDFReaderPath)
+	cfg.ExcelPassword = strings.TrimSpace(loaded.ExcelPassword)
+	cfg.AutoSyncMinutes = max(loaded.AutoSyncMinutes, 0)
+	cfg.PDFIndexMaxAgeMinutes = max(loaded.PDFIndexMaxAgeMinutes, 0)
+	if loaded.FontScale >= 0.8 && loaded.FontScale <= 1.5 {
+		cfg.FontScale = loaded.FontScale
+	}
+	if len(loaded.ExcludedWorkbooks) > 0 {
+		cfg.ExcludedWorkbooks = cleanPathList(loaded.ExcludedWorkbooks)
+	}
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(data, &raw) == nil {
+		for k, dst := range map[string]*bool{
+			"tray_enabled": &cfg.TrayEnabled, "close_to_tray": &cfg.CloseToTray,
+			"read_only_pdf": &cfg.ReadOnlyPDF, "datasheet_only": &cfg.DatasheetOnly,
+			"detail_pinned": &cfg.DetailPinned, "open_excel_password": &cfg.OpenExcelPassword,
+		} {
+			if v, ok := raw[k]; ok {
+				_ = json.Unmarshal(v, dst)
 			}
-			if v, ok := raw["close_to_tray"]; ok {
-				_ = json.Unmarshal(v, &cfg.CloseToTray)
-			}
-			if v, ok := raw["read_only_pdf"]; ok {
-				_ = json.Unmarshal(v, &cfg.ReadOnlyPDF)
-			}
-			if v, ok := raw["datasheet_only"]; ok {
-				_ = json.Unmarshal(v, &cfg.DatasheetOnly)
-			}
-			if v, ok := raw["detail_pinned"]; ok {
-				_ = json.Unmarshal(v, &cfg.DetailPinned)
-			}
-			if v, ok := raw["open_excel_password"]; ok {
-				_ = json.Unmarshal(v, &cfg.OpenExcelPassword)
-			}
 		}
-		cfg.PDFReaderPath = strings.TrimSpace(loaded.PDFReaderPath)
-		cfg.ExcelPassword = strings.TrimSpace(loaded.ExcelPassword)
-		if loaded.AutoSyncMinutes >= 0 {
-			cfg.AutoSyncMinutes = loaded.AutoSyncMinutes
-		}
-		if loaded.FontScale >= 0.8 && loaded.FontScale <= 1.5 {
-			cfg.FontScale = loaded.FontScale
-		}
-		if len(loaded.ExcludedWorkbooks) > 0 {
-			cfg.ExcludedWorkbooks = cleanPathList(loaded.ExcludedWorkbooks)
-		}
-		if cfg.AutoSyncMinutes < 0 {
-			cfg.AutoSyncMinutes = 0
-		}
-		if cfg.PDFIndexMaxAgeMinutes < 0 {
-			cfg.PDFIndexMaxAgeMinutes = 0
-		}
-		// Keys another version wrote are not lost when this one saves.
 	}
 	return cfg
-}
-
-func cleanPathList(list []string) []string {
-	var cleaned []string
-	for _, p := range list {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			cleaned = append(cleaned, trimmed)
-		}
-	}
-	return cleaned
-}
-
-func validSortMode(m SortMode) bool {
-	switch m {
-	case SortSourceOrder, SortBHS, SortName, SortManufacturer, SortSpec, SortUpdated:
-		return true
-	}
-	return false
 }
 
 func saveConfig(exeDir string, cfg Config) error {
@@ -184,17 +113,75 @@ func saveConfig(exeDir string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath(exeDir), data, 0o666)
+	return os.WriteFile(filepath.Join(exeDir, "config.json"), data, 0o666)
 }
 
-// resolveConfiguredDir resolves a configured directory: whitespace and quotes
-// are trimmed, %VAR% and $VAR are expanded, a relative path is relative to the
-// program directory, and UNC paths and mapped drives are kept as they are.
+func cleanPathList(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, p := range list {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+var sortModes = []struct {
+	mode  SortMode
+	label string
+}{
+	{SortSourceOrder, "原表顺序"}, {SortBHS, "零件号"}, {SortName, "元件名称"},
+	{SortManufacturer, "品牌/供应商"}, {SortSpec, "型号 / 规格"}, {SortUpdated, "最近修改"},
+}
+
+func sortModeOptions() []string {
+	out := make([]string, len(sortModes))
+	for i, m := range sortModes {
+		out[i] = m.label
+	}
+	return out
+}
+
+func sortModeLabel(m SortMode) string {
+	for _, sm := range sortModes {
+		if sm.mode == m {
+			return sm.label
+		}
+	}
+	return "原表顺序"
+}
+
+func sortModeFromLabel(label string) SortMode {
+	for _, sm := range sortModes {
+		if sm.label == label {
+			return sm.mode
+		}
+	}
+	return SortSourceOrder
+}
+
+func expandWindowsEnv(p string) string {
+	for {
+		i := strings.IndexByte(p, '%')
+		if i < 0 {
+			break
+		}
+		j := strings.IndexByte(p[i+1:], '%')
+		if j < 0 {
+			break
+		}
+		j += i + 1
+		if val, ok := os.LookupEnv(p[i+1 : j]); ok {
+			p = p[:i] + val + p[j+1:]
+		} else {
+			p = p[:i] + "%\x00%" + p[j+1:]
+		}
+	}
+	return strings.ReplaceAll(p, "%\x00%", "%")
+}
+
 func resolveConfiguredDir(exeDir, configured string) string {
-	p := strings.TrimSpace(configured)
-	p = expandWindowsEnv(p)
-	p = os.ExpandEnv(p)
-	p = strings.Trim(p, `"`)
+	p := strings.Trim(os.ExpandEnv(expandWindowsEnv(strings.TrimSpace(configured))), `"`)
 	if p == "" {
 		return ""
 	}
@@ -209,27 +196,36 @@ func resolveExcelPath(exeDir string, paths []string, filename string) string {
 		return ""
 	}
 	for _, p := range paths {
-		targetDir := p
-		if !filepath.IsAbs(targetDir) {
-			targetDir = filepath.Join(exeDir, targetDir)
+		dir := p
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(exeDir, dir)
 		}
-		candidate := filepath.Join(targetDir, filename)
-		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
-			abs, err := filepath.Abs(candidate)
-			if err == nil {
+		if cand := filepath.Join(dir, filename); fileExists(cand) {
+			if abs, err := filepath.Abs(cand); err == nil {
 				return abs
 			}
-			return candidate
+			return cand
 		}
 	}
 	return ""
 }
 
+func resolveAllExcelPaths(exeDir, fileName string, paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if dir := resolveConfiguredDir(exeDir, p); dir != "" {
+			if c := filepath.Join(dir, fileName); fileExists(c) {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
 type DirCountStatus struct {
-	ConfiguredPath string
-	ResolvedPath   string
-	Exists         bool
-	FileCount      int
+	ConfiguredPath, ResolvedPath string
+	Exists                       bool
+	FileCount                    int
 }
 
 func checkExcelDirStatuses(baseDir string, paths []string) []DirCountStatus {
@@ -243,21 +239,17 @@ func checkExcelDirStatuses(baseDir string, paths []string) []DirCountStatus {
 		if !filepath.IsAbs(resolved) && !strings.HasPrefix(resolved, `\\`) {
 			resolved = filepath.Join(baseDir, resolved)
 		}
-		abs, err := filepath.Abs(resolved)
-		if err == nil {
+		if abs, err := filepath.Abs(resolved); err == nil {
 			resolved = abs
 		}
-		st := DirCountStatus{
-			ConfiguredPath: trimmed,
-			ResolvedPath:   resolved,
-		}
-		fi, err := os.Stat(resolved)
-		if err == nil && fi.IsDir() {
+		st := DirCountStatus{ConfiguredPath: trimmed, ResolvedPath: resolved}
+		if fi, err := os.Stat(resolved); err == nil && fi.IsDir() {
 			st.Exists = true
-			entries, _ := os.ReadDir(resolved)
-			for _, entry := range entries {
-				if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".xlsx") {
-					st.FileCount++
+			if entries, err := os.ReadDir(resolved); err == nil {
+				for _, e := range entries {
+					if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".xlsx") {
+						st.FileCount++
+					}
 				}
 			}
 		}
@@ -266,101 +258,119 @@ func checkExcelDirStatuses(baseDir string, paths []string) []DirCountStatus {
 	return list
 }
 
-// readerCandidates lists viewers a read-only open can use, in order: the
-// configured one, then the ones that reliably open a PDF without modifying it.
+func fileExists(path string) bool { fi, err := os.Stat(path); return err == nil && !fi.IsDir() }
+
+var fileNameSanitizer = strings.NewReplacer(`\`, `_`, `"`, `_`, "*", "_", "?", "_", "<", "_", ">", "_", ":", "_", "|", "_", "/", "_")
+
+func sanitizeFileName(name string) string { return strings.TrimSpace(fileNameSanitizer.Replace(name)) }
+
 func readerCandidates(configured string) []string {
 	var out []string
-	if strings.TrimSpace(configured) != "" {
-		out = append(out, strings.TrimSpace(configured))
+	if t := strings.TrimSpace(configured); t != "" {
+		out = append(out, t)
 	}
-	programFiles := os.Getenv("ProgramFiles")
-	programFilesX86 := os.Getenv("ProgramFiles(x86)")
-
-	// SumatraPDF: opens fast, remembers its state, never locks the file for
-	// writing beyond what a viewer needs.
-	for _, dir := range []string{programFiles, programFilesX86, os.Getenv("LOCALAPPDATA")} {
-		if dir == "" {
-			continue
-		}
-		out = append(out, filepath.Join(dir, "SumatraPDF", "SumatraPDF.exe"))
-		out = append(out, filepath.Join(dir, "Programs", "SumatraPDF", "SumatraPDF.exe"))
-	}
-	// Adobe Acrobat and Reader, which open a PDF read-only with a /A
-	// parameter; the app only passes it the file to open.
-	commonAdobedDirs := []string{
-		"Adobe\\Acrobat DC\\Acrobat\\Acrobat.exe",
-		"Adobe\\Acrobat Reader DC\\Reader\\AcroRd32.exe",
-		"Adobe\\Acrobat Reader DC\\Reader\\Acrobat.exe",
-		"Adobe\\Acrobat Reader\\Reader\\AcroRd32.exe",
-		"Adobe\\Acrobat 2017\\Acrobat\\Acrobat.exe",
-		"Adobe\\Acrobat 2017\\Acrobat\\AcroRd32.exe",
-	}
-	for _, dir := range []string{programFiles, programFilesX86} {
-		if dir == "" {
-			continue
-		}
-		for _, rel := range commonAdobedDirs {
-			out = append(out, filepath.Join(dir, rel))
+	pf, pf86, local := os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), os.Getenv("LOCALAPPDATA")
+	for _, dir := range []string{pf, pf86, local} {
+		if dir != "" {
+			out = append(out, filepath.Join(dir, "SumatraPDF", "SumatraPDF.exe"), filepath.Join(dir, "Programs", "SumatraPDF", "SumatraPDF.exe"))
 		}
 	}
-	// Microsoft Edge opens PDFs in a browser tab and can be told the file
-	// is read-only by a copy in a temp folder.
-	for _, dir := range []string{programFiles, programFilesX86, os.Getenv("LOCALAPPDATA")} {
-		if dir == "" {
-			continue
+	for _, dir := range []string{pf, pf86} {
+		if dir != "" {
+			for _, rel := range []string{
+				`Adobe\Acrobat DC\Acrobat\Acrobat.exe`, `Adobe\Acrobat Reader DC\Reader\AcroRd32.exe`,
+				`Adobe\Acrobat Reader DC\Reader\Acrobat.exe`, `Adobe\Acrobat Reader\Reader\AcroRd32.exe`,
+			} {
+				out = append(out, filepath.Join(dir, rel))
+			}
 		}
-		out = append(out, filepath.Join(dir, "Microsoft", "Edge", "Application", "msedge.exe"))
+	}
+	for _, dir := range []string{pf, pf86, local} {
+		if dir != "" {
+			out = append(out, filepath.Join(dir, "Microsoft", "Edge", "Application", "msedge.exe"))
+		}
 	}
 	return out
 }
 
-// cleanPDFReaderArgument reports whether the configured reader path is a
-// usable executable.
 func cleanPDFReaderArgument(p string) string {
 	p = strings.Trim(strings.TrimSpace(os.ExpandEnv(p)), `"`)
-	if p == "" {
-		return ""
-	}
-	if fi, err := os.Stat(p); err != nil || fi.IsDir() {
+	if p == "" || !fileExists(p) {
 		return ""
 	}
 	return p
 }
 
-func sortModeOptions() []string {
-	return []string{"原表顺序", "零件号", "元件名称", "品牌/供应商", "型号 / 规格", "最近修改"}
+// Theme & Palette — drafting paper (light) and blueprint ink (dark).
+type Palette struct{ IsDark bool }
+
+var (
+	lightPalette  = Palette{IsDark: false}
+	darkPalette   = Palette{IsDark: true}
+	cAppBg        = s.LightDark(s.Hex("#E6E4DE"), s.Hex("#0B0F14"))
+	cSidebarBg    = s.LightDark(s.Hex("#EFEDE7"), s.Hex("#10161D"))
+	cMainBg       = s.LightDark(s.Hex("#F7F6F2"), s.Hex("#0E141A"))
+	cStatusBarBg  = s.LightDark(s.Hex("#EDEBE5"), s.Hex("#0A0E13"))
+	cSurface      = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#161E26"))
+	cSurfaceHover = s.LightDark(s.Hex("#F1EFE9"), s.Hex("#1C2630"))
+	cRowEven      = s.LightDark(s.Hex("#F7F6F2"), s.Hex("#0E141A"))
+	cRowOdd       = s.LightDark(s.Hex("#F2F1EC"), s.Hex("#111820"))
+	cRowHover     = s.LightDark(s.Hex("#EDF0F3"), s.Hex("#16202A"))
+	cRowSelected  = s.LightDark(s.Hex("#E3ECF7"), s.Hex("#12283F"))
+	cBorder       = s.LightDark(s.Hex("#D6D2C8"), s.RGBA(214, 226, 236, 0.14))
+	cBorderSubtle = s.LightDark(s.Hex("#E2DFD7"), s.RGBA(214, 226, 236, 0.07))
+	cBorderStrong = s.LightDark(s.Hex("#B9B4A8"), s.RGBA(214, 226, 236, 0.26))
+	cText         = s.LightDark(s.Hex("#1A1B1D"), s.Hex("#E8ECEF"))
+	cTextMuted    = s.LightDark(s.Hex("#575A5E"), s.Hex("#9AA7B2"))
+	cTextFaint    = s.LightDark(s.Hex("#83878C"), s.Hex("#6E7D8A"))
+	cAccent       = s.LightDark(s.Hex("#164F8C"), s.Hex("#6BA6F2"))
+	cAccentHover  = s.LightDark(s.Hex("#123F70"), s.Hex("#8CBDFC"))
+	cAccentText   = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#0B0F14"))
+	cAccentBg     = s.LightDark(s.Hex("#EAF1F8"), s.RGBA(86, 148, 224, 0.16))
+	cSuccess      = s.LightDark(s.Hex("#2C6E4F"), s.Hex("#4FB488"))
+	cSuccessText  = s.LightDark(s.Hex("#1F5A3E"), s.Hex("#7ACDA6"))
+	cWarning      = s.LightDark(s.Hex("#8A5A12"), s.Hex("#D9A441"))
+	cWarningText  = s.LightDark(s.Hex("#744A0C"), s.Hex("#EBC16E"))
+	cWarningBg    = s.LightDark(s.RGBA(138, 90, 18, 0.10), s.RGBA(217, 164, 65, 0.12))
+	cDanger       = s.LightDark(s.Hex("#9B2C24"), s.Hex("#D96A62"))
+	cDangerText   = s.LightDark(s.Hex("#7F221B"), s.Hex("#EE9189"))
+	cDangerBg     = s.LightDark(s.RGBA(155, 44, 36, 0.10), s.RGBA(217, 106, 98, 0.14))
+	cDangerBorder = s.LightDark(s.RGBA(155, 44, 36, 0.30), s.RGBA(217, 106, 98, 0.35))
+	cModalShadow  = s.RGBA(0, 0, 0, 0.35)
+	themeLight    = buildTheme(true)
+	themeDark     = buildTheme(false)
+)
+
+func buildTheme(isLight bool) *ui.Theme {
+	var t ui.Theme
+	if isLight {
+		t = *ui.LightTheme()
+		t.Background, t.Surface, t.SurfaceHover, t.SurfacePressed = s.Hex("#F7F6F2"), s.Hex("#FFFFFF"), s.Hex("#F1EFE9"), s.Hex("#E4E1D9")
+		t.Border, t.Text, t.TextMuted = s.Hex("#D6D2C8"), s.Hex("#1A1B1D"), s.Hex("#575A5E")
+		t.Accent, t.AccentHover, t.AccentPressed, t.AccentText = s.Hex("#164F8C"), s.Hex("#123F70"), s.Hex("#0E3157"), s.Hex("#FFFFFF")
+		t.Selection, t.Scrollbar = s.Hex("#E3ECF7"), s.RGBA(26, 27, 29, 0.22)
+	} else {
+		t = *ui.DarkTheme()
+		t.Background, t.Surface, t.SurfaceHover, t.SurfacePressed = s.Hex("#0E141A"), s.Hex("#161E26"), s.Hex("#1C2630"), s.Hex("#233042")
+		t.Border, t.Text, t.TextMuted = s.RGBA(214, 226, 236, 0.14), s.Hex("#E8ECEF"), s.Hex("#9AA7B2")
+		t.Accent, t.AccentHover, t.AccentPressed, t.AccentText = s.Hex("#6BA6F2"), s.Hex("#8CBDFC"), s.Hex("#4E8CD8"), s.Hex("#0B0F14")
+		t.Selection, t.Scrollbar = s.Hex("#12283F"), s.RGBA(232, 236, 239, 0.20)
+	}
+	t.Radius, t.Spacing, t.FontSize = uiRadius, 4, 13
+	t.Font = "Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif"
+	return &t
 }
 
-func sortModeLabel(m SortMode) string {
-	switch m {
-	case SortBHS:
-		return "零件号"
-	case SortName:
-		return "元件名称"
-	case SortManufacturer:
-		return "品牌/供应商"
-	case SortSpec:
-		return "型号 / 规格"
-	case SortUpdated:
-		return "最近修改"
-	default:
-		return "原表顺序"
+func clampFontScale(v float64) float32 {
+	if v == 0 {
+		return 1
 	}
+	return float32(min(max(v, 0.8), 1.5))
 }
 
-func sortModeFromLabel(label string) SortMode {
-	switch label {
-	case "零件号":
-		return SortBHS
-	case "元件名称":
-		return SortName
-	case "品牌/供应商":
-		return SortManufacturer
-	case "型号 / 规格":
-		return SortSpec
-	case "最近修改":
-		return SortUpdated
-	default:
-		return SortSourceOrder
+func (a *app) theme() *Palette {
+	if a.lightTheme {
+		return &lightPalette
 	}
+	return &darkPalette
 }

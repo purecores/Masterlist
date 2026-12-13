@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestPDFScannerRecursiveAndCache(t *testing.T) {
@@ -441,5 +444,108 @@ func TestComputeColumnWidths(t *testing.T) {
 	}
 	if !(narrow[2] <= std[2] && std[2] < wide[2]) {
 		t.Errorf("spec column should grow with viewport: narrow=%v std=%v wide=%v", narrow[2], std[2], wide[2])
+	}
+}
+
+func TestFuzzySearchMatchHighlightsAndBadges(t *testing.T) {
+	var noStyle s.Attr
+	highlightedTexts := func(spans []ui.Span) []string {
+		var out []string
+		for _, sp := range spans {
+			if sp.Style != noStyle {
+				out = append(out, sp.Text)
+			}
+		}
+		return out
+	}
+
+	// 1. Direct, separator-normalized, synonym, typo, and subsequence span highlighting.
+	if sp := highlightSpans("Siemens 断路器", nil, nil, stMatchHi); len(sp) != 1 || sp[0].Style != noStyle {
+		t.Fatalf("empty tokens must return single unstyled span, got %+v", sp)
+	}
+	if hi := highlightedTexts(highlightSpans("2002-6301 端子", parseQueryTokens("20026301"), nil, stMatchHi)); !slices.Equal(hi, []string{"2002-6301"}) {
+		t.Errorf("separator-normalized highlight = %v, want [2002-6301]", hi)
+	}
+	if hi := highlightedTexts(highlightSpans("微型断路器 3P", parseQueryTokens("mcb"), []string{"断路器"}, stMatchHi)); !slices.Equal(hi, []string{"断路器"}) {
+		t.Errorf("synonym highlight = %v, want [断路器]", hi)
+	}
+	if hi := highlightedTexts(highlightSpans("Siemens AG", parseQueryTokens("simens"), []string{"siemens"}, stMatchHi)); !slices.Equal(hi, []string{"Siemens"}) {
+		t.Errorf("typo highlight = %v, want [Siemens]", hi)
+	}
+	if hi := highlightedTexts(highlightSpans("3RV2011-1AA10", parseQueryTokens("3r211"), nil, stMatchHi)); len(hi) == 0 {
+		t.Errorf("subsequence highlight expected non-empty spans for 3r211 in 3RV2011-1AA10")
+	}
+
+	// 2. Match badges and tooltips for direct, synonym, typo, and hidden-field hits.
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
+	a.loading = false
+	a.parts = []*Part{
+		{ID: 1, BHSNo: "100917800", DescriptionCN: "断路器", DescriptionEN: "Miniature Circuit Breaker", Spec: "3RV2011-1AA10", OrderNo: "ORD-998877", Manufacturer: "Siemens", Remark: "防爆专用批次", Status: "active"},
+		{ID: 2, BHSNo: "100500600", DescriptionCN: "交流接触器", DescriptionEN: "AC Contactor 24VDC", Spec: "3RT2015-1BB41", Manufacturer: "Siemens", Status: "active"},
+	}
+	for _, p := range a.parts {
+		p.prepare()
+	}
+
+	a.query = "3RV2011"
+	a.refreshResults(0)
+	if mi := a.matchInfo[1]; mi.badgeLabel != "" {
+		t.Errorf("direct visible match should not show badge, got %q", mi.badgeLabel)
+	}
+
+	a.query = "simens 接触器"
+	a.refreshResults(0)
+	if mi := a.matchInfo[2]; mi.badgeLabel != "容错" || !strings.Contains(mi.badgeTip, "siemens") {
+		t.Errorf("typo match badge = (%q, %q), want (容错, contains siemens)", mi.badgeLabel, mi.badgeTip)
+	}
+
+	a.query = "mcb"
+	a.refreshResults(0)
+	if mi := a.matchInfo[1]; mi.badgeLabel != "同义" || !strings.Contains(mi.badgeTip, "断路器") {
+		t.Errorf("synonym match badge = (%q, %q), want (同义, contains 断路器)", mi.badgeLabel, mi.badgeTip)
+	}
+
+	a.query = "Miniature"
+	a.refreshResults(0)
+	if mi := a.matchInfo[1]; mi.badgeLabel != "英文名" || !strings.Contains(mi.badgeTip, "Miniature") {
+		t.Errorf("hidden EN name badge = (%q, %q), want (英文名, contains Miniature)", mi.badgeLabel, mi.badgeTip)
+	}
+
+	a.query = "ORD-998877"
+	a.refreshResults(0)
+	if mi := a.matchInfo[1]; mi.badgeLabel != "订货号" {
+		t.Errorf("hidden OrderNo badge = %q, want 订货号", mi.badgeLabel)
+	}
+
+	a.query = "防爆专用"
+	a.refreshResults(0)
+	if mi := a.matchInfo[1]; mi.badgeLabel != "备注" {
+		t.Errorf("hidden Remark badge = %q, want 备注", mi.badgeLabel)
+	}
+
+	// 3. Render in MyGo UI Tester to verify search strip, badges, and detail panel render cleanly.
+	a.query = "simens 接触器"
+	a.refreshResults(0)
+	tt := ui.NewTester(a.view, 1360, 860)
+	if !tt.HasText("按相关度排序") {
+		t.Errorf("expected search status strip text in UI")
+	}
+	if !tt.HasText("容错") {
+		t.Errorf("expected fuzzy match pill '容错' in UI")
+	}
+
+	a.query = "Miniature"
+	a.refreshResults(0)
+	tt.Frame()
+	if !tt.HasText("英文名") {
+		t.Errorf("expected hidden-field pill '英文名' in UI")
+	}
+
+	a.query = ""
+	a.refreshResults(0)
+	tt.Frame()
+	if tt.HasText("按相关度排序") {
+		t.Errorf("search status strip should hide after clearing query")
 	}
 }

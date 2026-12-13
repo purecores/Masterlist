@@ -8,10 +8,30 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+type matchKind uint8
+
+const (
+	matchNone matchKind = iota
+	matchDirect
+	matchSynonym
+	matchTypo
+	matchSubseq
+)
+
+type partMatchInfo struct {
+	score      int
+	kind       matchKind
+	badgeLabel string
+	badgeTip   string
+	extraTerms []string
+}
 
 type fileRow struct {
 	dir    string
@@ -31,6 +51,8 @@ type app struct {
 	parts, results, resultsBuf, partRef                         []*Part
 	books                                                       []WorkbookInfo
 	partGrams                                                   map[string][]int32
+	activeTokens                                                []queryToken
+	matchInfo                                                   map[int64]partMatchInfo
 	workbookSel, sheetSel, resultSel, filterStatus, filterTypes int
 	loading, trayReady, quitting, sortDesc, inspectorOpen       bool
 	formOpen, editing, datasheetModalOpen, syncModalOpen        bool
@@ -47,6 +69,7 @@ type app struct {
 	trayStatusSig, syncErrSig, fileListStatusSig             *ui.Signal[string]
 	workbookSelSig, sheetSelSig, filterVerSig, themeModeSig  *ui.Signal[int]
 	pdfVerSig, fileListCountSig, fileListDirCntSig           *ui.Signal[int]
+	searchVerSig                                             *ui.Signal[int]
 	selectedIDSig                                            *ui.Signal[int64]
 	fontScaleSig                                             *ui.Signal[float64]
 	summarySig                                               *ui.Signal[Summary]
@@ -175,7 +198,8 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 		syncErrSig: ui.NewSignal(""), syncResultSig: ui.NewSignal[*SyncResult](nil),
 		fileListOpenSig: ui.NewSignal(false), fileListStatusSig: ui.NewSignal(""), fileListSyncingSig: ui.NewSignal(false),
 		fileListRowsSig: ui.NewSignalFunc[[]fileRow](nil, nil), fileListCountSig: ui.NewSignal(0),
-		fileListDirCntSig: ui.NewSignal(0), colWidthsSig: ui.NewSignal([7]float32{114, 240, 210, 114, 126, 52, 64}),
+		fileListDirCntSig: ui.NewSignal(0), searchVerSig: ui.NewSignal(0),
+		colWidthsSig: ui.NewSignal([7]float32{114, 240, 210, 114, 126, 52, 64}),
 		detailScroll: ui.NewScrollState(),
 	}
 	a.trayStatusSig.Set(a.trayStatusLine())
@@ -401,9 +425,18 @@ func isSubsequence(needle, hay string) bool {
 }
 
 func scorePart(p *Part, tokens []queryToken) int {
+	return scorePartDetail(p, tokens).score
+}
+
+func scorePartDetail(p *Part, tokens []queryToken) partMatchInfo {
+	var info partMatchInfo
 	total := 0
+	var fuzzyFrom, fuzzyTo, hiddenField, hiddenVal string
 	for _, tk := range tokens {
 		best := 0
+		tokKind := matchDirect
+		matchedTerm := tk.raw
+		matchedNorm := tk.norm
 		r, n := tk.raw, tk.norm
 
 		if p.bhsLower != "" {
@@ -455,6 +488,9 @@ func scorePart(p *Part, tokens []queryToken) int {
 			for _, syn := range tk.syns {
 				if strings.Contains(p.searchBlob, syn) {
 					best = 260
+					tokKind = matchSynonym
+					matchedTerm = syn
+					matchedNorm = normalizeAlnum(syn)
 					break
 				}
 			}
@@ -464,29 +500,320 @@ func scorePart(p *Part, tokens []queryToken) int {
 			if len(n) >= 7 {
 				maxDist = 2
 			}
+			bestWord := ""
 			for _, w := range p.words {
 				if d := damerauLevenshtein(n, w, maxDist); d <= maxDist {
 					if sc := 180 - d*40; sc > best {
 						best = sc
+						bestWord = w
 					}
 					if d == 1 {
 						break
 					}
 				}
 			}
-			if best == 0 && len(n) >= 5 && (isSubsequence(n, p.specNorm) || isSubsequence(n, p.orderNorm) || isSubsequence(n, p.bhsNorm)) {
+			if best > 0 {
+				tokKind = matchTypo
+				matchedTerm = bestWord
+				matchedNorm = bestWord
+			} else if len(n) >= 5 && (isSubsequence(n, p.specNorm) || isSubsequence(n, p.orderNorm) || isSubsequence(n, p.bhsNorm)) {
 				best = 120
+				tokKind = matchSubseq
 			}
 		}
 		if best == 0 {
-			return 0
+			return partMatchInfo{}
 		}
 		total += best
+
+		if tokKind == matchSynonym || tokKind == matchTypo {
+			if matchedTerm != "" && !slices.Contains(info.extraTerms, matchedTerm) {
+				info.extraTerms = append(info.extraTerms, matchedTerm)
+			}
+		}
+		if tokKind > info.kind {
+			info.kind = tokKind
+			fuzzyFrom, fuzzyTo = tk.raw, matchedTerm
+		}
+		if hiddenField == "" {
+			visHit := false
+			if tokKind == matchSubseq {
+				visHit = isSubsequence(n, p.specNorm) || isSubsequence(n, p.bhsNorm)
+				if !visHit && isSubsequence(n, p.orderNorm) {
+					hiddenField, hiddenVal = "订货号", p.OrderNo
+				}
+			} else if !visibleMatchesTerm(p, matchedTerm, matchedNorm) {
+				hiddenField, hiddenVal = detectHiddenHit(p, matchedTerm, matchedNorm)
+			}
+		}
 	}
 	if p.Status == "active" {
 		total += 20
 	}
-	return total
+	info.score = total
+	if info.kind == matchNone {
+		info.kind = matchDirect
+	}
+	info.badgeLabel, info.badgeTip = formatMatchBadge(info.kind, fuzzyFrom, fuzzyTo, hiddenField, hiddenVal)
+	return info
+}
+
+func visibleMatchesTerm(p *Part, raw, norm string) bool {
+	if raw != "" {
+		nameLower := p.descCNLower
+		if p.DescriptionCN == "" {
+			nameLower = p.descENLower
+		}
+		if strings.Contains(p.bhsLower, raw) || strings.Contains(nameLower, raw) ||
+			strings.Contains(p.specLower, raw) || strings.Contains(p.mfrLower, raw) ||
+			strings.Contains(strings.ToLower(p.SourceLabel()), raw) {
+			return true
+		}
+	}
+	if len(norm) >= 3 {
+		if strings.Contains(p.bhsNorm, norm) || strings.Contains(p.specNorm, norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectHiddenHit(p *Part, raw, norm string) (string, string) {
+	check := func(val, low, nrm string) bool {
+		if val == "" {
+			return false
+		}
+		if raw != "" && strings.Contains(low, raw) {
+			return true
+		}
+		if len(norm) >= 3 && nrm != "" && strings.Contains(nrm, norm) {
+			return true
+		}
+		return false
+	}
+	if p.DescriptionCN != "" && check(p.DescriptionEN, p.descENLower, "") {
+		return "英文名", p.DescriptionEN
+	}
+	if check(p.OrderNo, p.orderLower, p.orderNorm) {
+		return "订货号", p.OrderNo
+	}
+	for _, alt := range []string{p.AlternateNo, p.RelatedPart, p.CNPartNo, p.DonganPartNo, p.SPartNo} {
+		if alt != "" && check(alt, strings.ToLower(alt), normalizeAlnum(alt)) {
+			return "替代号", alt
+		}
+	}
+	if p.Remark != "" && check(p.Remark, strings.ToLower(p.Remark), "") {
+		return "备注", p.Remark
+	}
+	if p.Machine != "" && check(p.Machine, strings.ToLower(p.Machine), "") {
+		return "机型", p.Machine
+	}
+	if check(p.Category, p.catLower, "") || check(categoryName(p.Category), p.catNameLower, "") {
+		return "类别", categoryName(p.Category)
+	}
+	if p.SourceFile != "" && check(p.SourceFile, strings.ToLower(p.SourceFile), "") {
+		return "原表", originalTableName(p.SourceFile)
+	}
+	return "", ""
+}
+
+func truncateSnippet(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func formatMatchBadge(kind matchKind, from, to, hiddenField, hiddenVal string) (string, string) {
+	snip := truncateSnippet(hiddenVal, 36)
+	switch kind {
+	case matchTypo:
+		tip := fmt.Sprintf("拼写容错匹配：%s ≈ %s", from, to)
+		if hiddenField != "" {
+			return "容错·" + hiddenField, fmt.Sprintf("%s（%s：%s）", tip, hiddenField, snip)
+		}
+		return "容错", tip
+	case matchSubseq:
+		tip := fmt.Sprintf("字符序列模糊匹配：%s", from)
+		if hiddenField != "" {
+			return "模糊·" + hiddenField, fmt.Sprintf("%s（%s：%s）", tip, hiddenField, snip)
+		}
+		return "模糊", tip
+	case matchSynonym:
+		tip := fmt.Sprintf("同义词匹配：%s → %s", from, to)
+		if hiddenField != "" {
+			return "同义·" + hiddenField, fmt.Sprintf("%s（%s：%s）", tip, hiddenField, snip)
+		}
+		return "同义", tip
+	default:
+		if hiddenField != "" {
+			return hiddenField, fmt.Sprintf("%s命中：%s", hiddenField, snip)
+		}
+		return "", ""
+	}
+}
+
+func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiStyle s.Attr) []ui.Span {
+	if text == "" || len(tokens) == 0 {
+		return []ui.Span{{Text: text}}
+	}
+	runeStarts := make([]int, 0, len(text)+1)
+	lowerRunes := make([]rune, 0, len(text))
+	for i, r := range text {
+		runeStarts = append(runeStarts, i)
+		lowerRunes = append(lowerRunes, unicode.ToLower(r))
+	}
+	runeStarts = append(runeStarts, len(text))
+	nRunes := len(lowerRunes)
+	mark := make([]bool, nRunes)
+	anyMarked := false
+
+	markSub := func(needle string) bool {
+		if needle == "" {
+			return false
+		}
+		nr := []rune(strings.ToLower(needle))
+		nl := len(nr)
+		if nl == 0 || nl > nRunes {
+			return false
+		}
+		hit := false
+		for i := 0; i <= nRunes-nl; i++ {
+			ok := true
+			for j := 0; j < nl; j++ {
+				if lowerRunes[i+j] != nr[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				for j := 0; j < nl; j++ {
+					mark[i+j] = true
+				}
+				hit, anyMarked = true, true
+			}
+		}
+		return hit
+	}
+
+	var normRunes []rune
+	var normToOrig []int
+	normBuilt := false
+	buildNorm := func() {
+		if normBuilt {
+			return
+		}
+		normBuilt = true
+		normRunes = make([]rune, 0, nRunes)
+		normToOrig = make([]int, 0, nRunes)
+		for i, r := range lowerRunes {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				normRunes = append(normRunes, r)
+				normToOrig = append(normToOrig, i)
+			}
+		}
+	}
+
+	for _, tk := range tokens {
+		hit := markSub(tk.raw)
+		if !hit && len(tk.norm) >= 3 {
+			buildNorm()
+			nr := []rune(tk.norm)
+			nl := len(nr)
+			if nl > 0 && nl <= len(normRunes) {
+				for i := 0; i <= len(normRunes)-nl; i++ {
+					ok := true
+					for j := 0; j < nl; j++ {
+						if normRunes[i+j] != nr[j] {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						lo, hi := normToOrig[i], normToOrig[i+nl-1]
+						for k := lo; k <= hi; k++ {
+							mark[k] = true
+						}
+						hit, anyMarked = true, true
+					}
+				}
+			}
+		}
+		if !hit {
+			for _, syn := range tk.syns {
+				if markSub(syn) {
+					hit = true
+				}
+			}
+		}
+		if !hit && tk.isASCII && len(tk.norm) >= 4 {
+			maxDist := 1
+			if len(tk.norm) >= 7 {
+				maxDist = 2
+			}
+			i := 0
+			for i < nRunes {
+				r := lowerRunes[i]
+				if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+					i++
+					continue
+				}
+				j := i + 1
+				for j < nRunes && ((lowerRunes[j] >= 'a' && lowerRunes[j] <= 'z') || (lowerRunes[j] >= '0' && lowerRunes[j] <= '9')) {
+					j++
+				}
+				if j-i >= 3 {
+					w := string(lowerRunes[i:j])
+					if damerauLevenshtein(tk.norm, w, maxDist) <= maxDist {
+						for k := i; k < j; k++ {
+							mark[k] = true
+						}
+						hit, anyMarked = true, true
+					}
+				}
+				i = j
+			}
+		}
+		if !hit && tk.isASCII && len(tk.norm) >= 5 {
+			buildNorm()
+			nr := []rune(tk.norm)
+			ni := 0
+			pos := make([]int, 0, len(nr))
+			for i, r := range normRunes {
+				if ni < len(nr) && r == nr[ni] {
+					pos = append(pos, normToOrig[i])
+					ni++
+				}
+			}
+			if ni == len(nr) {
+				for _, idx := range pos {
+					mark[idx] = true
+				}
+				anyMarked = true
+			}
+		}
+	}
+	for _, extra := range extraTerms {
+		markSub(extra)
+	}
+	if !anyMarked {
+		return []ui.Span{{Text: text}}
+	}
+
+	out := make([]ui.Span, 0, 5)
+	start := 0
+	for i := 1; i <= nRunes; i++ {
+		if i == nRunes || mark[i] != mark[start] {
+			sp := ui.Span{Text: text[runeStarts[start]:runeStarts[i]]}
+			if mark[start] {
+				sp.Style = hiStyle
+			}
+			out = append(out, sp)
+			start = i
+		}
+	}
+	return out
 }
 
 func (a *app) refreshResults(keepID int64) {
@@ -503,6 +830,7 @@ func (a *app) refreshResults(keepID int64) {
 		a.rebuildPartIndex()
 	}
 
+	hadQuery := len(a.activeTokens) > 0
 	qTokens := parseQueryTokens(a.query)
 	selCat, selFile, sheet := "", "", a.selectedSheet()
 	if b := a.selectedBook(); b != nil {
@@ -546,26 +874,26 @@ func (a *app) refreshResults(keepID int64) {
 	}
 
 	filtered := a.resultsBuf[:0]
-	var scores map[int64]int
+	var matches map[int64]partMatchInfo
 	if len(qTokens) > 0 {
-		scores = make(map[int64]int, 64)
+		matches = make(map[int64]partMatchInfo, 64)
 	}
 
 	runScan := func(useIdx bool) {
 		filtered = filtered[:0]
-		if scores != nil {
-			clear(scores)
+		if matches != nil {
+			clear(matches)
 		}
 		visit := func(p *Part) {
 			if !baseMatch(p) {
 				return
 			}
 			if len(qTokens) > 0 {
-				sc := scorePart(p, qTokens)
-				if sc == 0 {
+				mi := scorePartDetail(p, qTokens)
+				if mi.score == 0 {
 					return
 				}
-				scores[p.ID] = sc
+				matches[p.ID] = mi
 			}
 			filtered = append(filtered, p)
 		}
@@ -589,8 +917,8 @@ func (a *app) refreshResults(keepID int64) {
 	if len(filtered) > 1 {
 		mode, desc := sortModeFromLabel(a.sortLabel), a.sortDesc
 		slices.SortFunc(filtered, func(x, y *Part) int {
-			if scores != nil {
-				if sx, sy := scores[x.ID], scores[y.ID]; sx != sy {
+			if matches != nil {
+				if sx, sy := matches[x.ID].score, matches[y.ID].score; sx != sy {
 					return sy - sx
 				}
 			}
@@ -598,6 +926,8 @@ func (a *app) refreshResults(keepID int64) {
 		})
 	}
 
+	a.activeTokens = qTokens
+	a.matchInfo = matches
 	a.results, a.resultSel = filtered, -1
 	if keepID > 0 {
 		a.resultSel = slices.IndexFunc(filtered, func(p *Part) bool { return p.ID == keepID })
@@ -612,6 +942,9 @@ func (a *app) refreshResults(keepID int64) {
 	a.resultsSig.Set(filtered)
 	a.selectedIDSig.Set(selID)
 	a.filterVerSig.Set(a.filterVerSig.Peek() + 1)
+	if len(qTokens) > 0 || hadQuery {
+		a.searchVerSig.Set(a.searchVerSig.Peek() + 1)
+	}
 }
 
 func compareNaturalBHS(a, b string) int {

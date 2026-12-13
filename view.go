@@ -31,6 +31,8 @@ var (
 	stErrBox    = s.Of(s.FontSize(11), s.TextColor(cDangerText), s.Padding(5, 8), s.Radius(4), s.Background(cDangerBg))
 	stSetTitle  = s.Of(s.FontSize(12), s.FontWeight(600), s.TextColor(cText))
 	stSetDesc   = s.Of(s.FontSize(10.5), s.TextColor(cTextMuted), s.Wrap(true))
+	stMatchHi   = s.Of(s.Background(cMatchBg), s.TextColor(cMatchText), s.FontWeight(600), s.Padding(0, 1.5), s.Radius(2.5))
+	stMatchPill = s.Of(s.Height(18), s.Padding(0, 5), s.Radius(9), s.Background(cMatchFuzzyBg), s.Align(s.Center), s.NoShrink(true))
 )
 
 var resultColumns = []struct {
@@ -418,7 +420,10 @@ func toolMenuBtn(iconName string, labelFn func() string, activeFn func() bool, b
 }
 
 func (a *app) scopeStrip() {
-	ui.Show(func() bool { _ = a.filterVerSig.Get(); return a.workbookSelSig.Get() >= 0 || a.filterActive() }, func() {
+	ui.Show(func() bool {
+		_, _ = a.filterVerSig.Get(), a.searchVerSig.Get()
+		return a.workbookSelSig.Get() >= 0 || a.filterActive() || len(a.activeTokens) > 0
+	}, func() {
 		hrow(func() {
 			ui.Show(func() bool { return a.workbookSelSig.Get() >= 0 }, func() {
 				ui.Text("工作表").Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextMuted), s.NoShrink(true))
@@ -442,6 +447,22 @@ func (a *app) scopeStrip() {
 					}
 					return sh
 				}).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.SingleLine(true))
+			})
+			ui.Show(func() bool { _ = a.searchVerSig.Get(); return len(a.activeTokens) > 0 }, func() {
+				ui.ButtonBase().Label("清除搜索").Tooltip("点击清除搜索关键词").OnClick(func() {
+					a.query = ""
+					a.querySig.Set("")
+					a.refreshResults(0)
+				}).Style(s.Height(22), s.Padding(0, 8), s.Gap(5), s.Radius(11), s.Background(cMatchBg), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					ui.Box().Style(stSize(5, 5), s.Radius(2.5), s.Background(cWarning))
+					ui.Text(func() string {
+						_, _ = a.searchVerSig.Get(), a.resultsSig.Get()
+						return fmt.Sprintf("搜索 \"%s\" · 命中 %s 件 · 按相关度排序", truncateSnippet(a.query, 24), formatInt(len(a.results)))
+					}).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cMatchText), s.SingleLine(true))
+					if ic := icon("x"); ic != nil {
+						ui.Icon(ic).Style(s.FontSize(9), s.TextColor(cMatchText))
+					}
+				})
 			})
 			ui.Spacer()
 			ui.Dynamic(func() {
@@ -474,6 +495,27 @@ func (a *app) scopeStrip() {
 			})
 		}, s.Height(38), s.Padding(0, 20), s.Align(s.Center), s.Gap(8), s.BorderWidth(0, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cAppBg))
 	})
+}
+
+func (a *app) matchSpans(partID int64, text string) func() []ui.Span {
+	return func() []ui.Span {
+		_ = a.searchVerSig.Get()
+		if len(a.activeTokens) == 0 {
+			return []ui.Span{{Text: text}}
+		}
+		var extra []string
+		if a.matchInfo != nil {
+			extra = a.matchInfo[partID].extraTerms
+		}
+		return highlightSpans(text, a.activeTokens, extra, stMatchHi)
+	}
+}
+
+func (a *app) matchFieldSpans(partID int64, val, fallback string) func() []ui.Span {
+	if strings.TrimSpace(val) == "" {
+		return func() []ui.Span { return []ui.Span{{Text: fallback}} }
+	}
+	return a.matchSpans(partID, val)
 }
 
 func (a *app) colWidth(idx int) func() s.Length {
@@ -566,11 +608,33 @@ func (a *app) resultRow(p *Part, row ui.ListRow) {
 		if p.Discontinued {
 			nameCol = cTextMuted
 		}
-		ui.Text(valueOr(p.BHSNo, "未编号")).Style(s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(600), s.TextColor(bhsCol), s.Width(a.colWidth(0)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
-		ui.Text(p.Name()).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(nameCol), s.Width(a.colWidth(1)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
-		ui.Text(valueOr(p.Spec, "—")).Style(stSub, s.Width(a.colWidth(2)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
-		ui.Text(valueOr(p.Manufacturer, "—")).Style(stSub, s.Width(a.colWidth(3)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
-		ui.Text(p.SourceLabel()).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(a.colWidth(4)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		ui.Spans(a.matchFieldSpans(p.ID, p.BHSNo, "未编号")).Style(s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(600), s.TextColor(bhsCol), s.Width(a.colWidth(0)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		hrow(func() {
+			ui.Spans(a.matchSpans(p.ID, p.Name())).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(nameCol), s.Shrink(1), s.SingleLine(true)).TooltipTruncated()
+			ui.Show(func() bool {
+				_ = a.searchVerSig.Get()
+				return a.matchInfo != nil && a.matchInfo[p.ID].badgeLabel != ""
+			}, func() {
+				ui.Row().Tooltip(func() string {
+					_ = a.searchVerSig.Get()
+					if a.matchInfo == nil {
+						return ""
+					}
+					return a.matchInfo[p.ID].badgeTip
+				}).Style(stMatchPill).Children(func() {
+					ui.Text(func() string {
+						_ = a.searchVerSig.Get()
+						if a.matchInfo == nil {
+							return ""
+						}
+						return a.matchInfo[p.ID].badgeLabel
+					}).Style(s.FontSize(9.5), s.FontWeight(600), s.TextColor(cMatchFuzzyTx), s.SingleLine(true))
+				})
+			})
+		}, s.Width(a.colWidth(1)), s.NoShrink(true), s.Gap(6), s.Align(s.Center), s.Overflow(s.Clip))
+		ui.Spans(a.matchFieldSpans(p.ID, p.Spec, "—")).Style(stSub, s.Width(a.colWidth(2)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		ui.Spans(a.matchFieldSpans(p.ID, p.Manufacturer, "—")).Style(stSub, s.Width(a.colWidth(3)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
+		ui.Spans(a.matchSpans(p.ID, p.SourceLabel())).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(a.colWidth(4)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
 		hrow(func() {
 			ui.Dynamic(func() {
 				_ = a.pdfVerSig.Get()
@@ -602,7 +666,7 @@ func (a *app) detailPanel() {
 	vcol(func() {
 		ui.Dynamic(func() {
 			selID := a.selectedIDSig.Get()
-			_ = a.resultsSig.Get()
+			_, _ = a.resultsSig.Get(), a.searchVerSig.Get()
 			var p *Part
 			for _, item := range a.results {
 				if item.ID == selID {
@@ -629,13 +693,13 @@ func (a *app) detailPanel() {
 			ui.ScrollView().TrackScroll(a.detailScroll).Selectable().Style(s.Grow(1), s.Padding(14, 18, 24, 18), s.Gap(14)).Children(func() {
 				a.datasheetCard(p)
 				a.sourceCard(p)
-				a.detailSection("规格", [][2]string{{"型号", p.Spec}, {"品牌", p.Manufacturer}, {"订货号", p.OrderNo}, {"单位", p.Unit}, {"属性", p.Dispo}})
-				a.detailSection("分类与机型", [][2]string{{"类别", categoryName(p.Category)}, {"子类别", p.Subcategory}, {"机型 / 功能", p.Machine}, {"认证", p.Cert}, {"WHR 进口", p.ImportFlag}})
-				a.detailSection("替代与关联", [][2]string{{"CN 零件号", p.CNPartNo}, {"DongAn 外包号", p.DonganPartNo}, {"S 零件号", p.SPartNo}})
+				a.detailSection(p.ID, "规格", [][2]string{{"型号", p.Spec}, {"品牌", p.Manufacturer}, {"订货号", p.OrderNo}, {"单位", p.Unit}, {"属性", p.Dispo}})
+				a.detailSection(p.ID, "分类与机型", [][2]string{{"类别", categoryName(p.Category)}, {"子类别", p.Subcategory}, {"机型 / 功能", p.Machine}, {"认证", p.Cert}, {"WHR 进口", p.ImportFlag}})
+				a.detailSection(p.ID, "替代与关联", [][2]string{{"CN 零件号", p.CNPartNo}, {"DongAn 外包号", p.DonganPartNo}, {"S 零件号", p.SPartNo}})
 				a.alternateLinks(p)
-				a.detailSection("库存与供货", [][2]string{{"价格", p.Price}, {"备件级别", p.SpareLevel}, {"当前库存", p.Stock}, {"安全库存", p.SafetyStock}, {"协议库存", p.ProtocolStock}, {"起订量 MOQ", p.MOQ}, {"货期", p.Delivery}, {"SLOB", p.SLOB}})
+				a.detailSection(p.ID, "库存与供货", [][2]string{{"价格", p.Price}, {"备件级别", p.SpareLevel}, {"当前库存", p.Stock}, {"安全库存", p.SafetyStock}, {"协议库存", p.ProtocolStock}, {"起订量 MOQ", p.MOQ}, {"货期", p.Delivery}, {"SLOB", p.SLOB}})
 				if p.Remark != "" {
-					a.detailSection("备注", [][2]string{{"说明", p.Remark}})
+					a.detailSection(p.ID, "备注", [][2]string{{"说明", p.Remark}})
 				}
 				ui.Textf("记录 #%d · 更新于 %s", p.ID, valueOr(formatImportedAt(p.UpdatedAt), "—")).Style(stMeta, s.Wrap(true))
 			})
@@ -656,15 +720,23 @@ func (a *app) detailHeader(p *Part) {
 			iconBtn("x", "收起详情", func() { a.inspectorOpen = false; a.inspectorSig.Set(false) })
 		}, s.Align(s.Center))
 		ui.Column().Selectable().Style(s.Gap(2)).Children(func() {
-			a.copyOnDbl(ui.Text(valueOr(p.BHSNo, "未编号")).Selectable().Style(s.FontSize(19), s.FontWeight(600), s.Font("monospace"), s.LetterSpacing(-0.3), s.TextColor(cText), s.SingleLine(true)), p.BHSNo)
-			a.copyOnDbl(ui.Text(p.Name()).Selectable().Style(s.FontSize(13), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), p.Name())
+			a.copyOnDbl(ui.Spans(a.matchFieldSpans(p.ID, p.BHSNo, "未编号")).Selectable().Style(s.FontSize(19), s.FontWeight(600), s.Font("monospace"), s.LetterSpacing(-0.3), s.TextColor(cText), s.SingleLine(true)), p.BHSNo)
+			a.copyOnDbl(ui.Spans(a.matchSpans(p.ID, p.Name())).Selectable().Style(s.FontSize(13), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), p.Name())
 			if sec := p.SecondaryName(); sec != "" {
-				ui.Text(sec).Style(s.FontSize(11), s.TextColor(cTextFaint), s.Wrap(true))
+				ui.Spans(a.matchSpans(p.ID, sec)).Selectable().Style(s.FontSize(11), s.TextColor(cTextFaint), s.Wrap(true))
 			}
 			if line := strings.Trim(strings.Join([]string{p.Spec, p.Manufacturer}, " · "), " ·"); line != "" {
-				ui.Text(line).Style(s.FontSize(11), s.TextColor(cTextMuted), s.SingleLine(true))
+				ui.Spans(a.matchSpans(p.ID, line)).Selectable().Style(s.FontSize(11), s.TextColor(cTextMuted), s.SingleLine(true))
 			}
 		})
+		if a.matchInfo != nil {
+			if mi := a.matchInfo[p.ID]; mi.badgeTip != "" {
+				hrow(func() {
+					ui.Box().Style(stSize(5, 5), s.Radius(2.5), s.Background(cMatchFuzzyTx), s.NoShrink(true))
+					ui.Text(mi.badgeTip).Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(cMatchFuzzyTx), s.Wrap(true), s.Grow(1))
+				}, s.Padding(4, 8), s.Gap(6), s.Radius(6), s.Background(cMatchFuzzyBg), s.Align(s.Center))
+			}
+		}
 		hrow(func() {
 			ui.PrimaryButton("修改器件").OnClick(a.openEdit).Style(s.Height(28), s.Padding(0, 12))
 			if p.SourceFile != "" {
@@ -737,12 +809,12 @@ func (a *app) sourceCard(p *Part) {
 	vcol(func() {
 		ui.Text("来源").Style(stSecLabel)
 		ui.Column().Selectable().Style(s.Gap(3)).Children(func() {
-			a.copyOnDbl(ui.Text(p.SourceFile).Selectable().Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), p.SourceFile)
+			a.copyOnDbl(ui.Spans(a.matchSpans(p.ID, p.SourceFile)).Selectable().Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), p.SourceFile)
 			sh := valueOr(p.SourceSheet, p.Subcategory)
 			if p.SourceRow > 0 {
 				sh = fmt.Sprintf("%s · 第 %d 行", sh, p.SourceRow)
 			}
-			ui.Text(sh).Style(stMeta)
+			ui.Spans(a.matchSpans(p.ID, sh)).Style(stMeta)
 		})
 		hrow(func() {
 			accentLink("打开本地副本", func() { a.openExcelFile(p.SourceFile) })
@@ -754,7 +826,7 @@ func (a *app) sourceCard(p *Part) {
 	}, s.Gap(6))
 }
 
-func (a *app) detailSection(title string, fields [][2]string) {
+func (a *app) detailSection(partID int64, title string, fields [][2]string) {
 	if !slices.ContainsFunc(fields, func(f [2]string) bool { return strings.TrimSpace(f[1]) != "" }) {
 		return
 	}
@@ -767,7 +839,7 @@ func (a *app) detailSection(title string, fields [][2]string) {
 			val := f[1]
 			hrow(func() {
 				ui.Text(f[0]).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(96), s.NoShrink(true))
-				a.copyOnDbl(ui.Text(val).Selectable().Style(s.FontSize(11.5), s.TextColor(cText), s.Grow(1), s.Wrap(true)), val)
+				a.copyOnDbl(ui.Spans(a.matchSpans(partID, val)).Selectable().Style(s.FontSize(11.5), s.TextColor(cText), s.Grow(1), s.Wrap(true)), val)
 			}, s.Align(s.Start), s.Gap(10), s.Padding(4, 0))
 		}
 	}, s.Gap(6))

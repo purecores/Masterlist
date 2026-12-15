@@ -41,25 +41,25 @@ type fileRow struct {
 }
 
 type app struct {
-	win                                                         *mygo.Window
-	dbPath, exeDir, query, sortLabel, filterCategory, filterMfr string
-	trayError, fileListQuery                                    string
-	store                                                       *Store
-	cfg                                                         Config
-	tray                                                        *mygo.Tray
-	summary                                                     Summary
-	parts, results, resultsBuf, partRef                         []*Part
-	books                                                       []WorkbookInfo
-	partGrams                                                   map[string][]int32
-	activeTokens                                                []queryToken
-	matchInfo                                                   map[int64]partMatchInfo
-	workbookSel, sheetSel, resultSel, filterStatus, filterTypes int
-	loading, trayReady, quitting, sortDesc, inspectorOpen       bool
-	formOpen, editing, datasheetModalOpen, syncModalOpen        bool
-	lightTheme, systemDark, appReady, fileListOnlyPart          bool
-	draft                                                       Part
-	pdfScanner                                                  *PDFScanner
-	autoSync                                                    autoSyncState
+	win                                                                    *mygo.Window
+	dbPath, exeDir, query, lastQuery, sortLabel, filterCategory, filterMfr string
+	trayError, fileListQuery                                               string
+	store                                                                  *Store
+	cfg                                                                    Config
+	tray                                                                   *mygo.Tray
+	summary, allSummary                                                    Summary
+	parts, allParts, results, resultsBuf, partRef                          []*Part
+	books, allBooks                                                        []WorkbookInfo
+	partGrams                                                              map[string][]int32
+	activeTokens                                                           []queryToken
+	matchInfo                                                              map[int64]partMatchInfo
+	workbookSel, sheetSel, resultSel, filterStatus, filterTypes            int
+	loading, trayReady, quitting, sortDesc, inspectorOpen                  bool
+	formOpen, editing, datasheetModalOpen, syncModalOpen                   bool
+	lightTheme, systemDark, appReady, fileListOnlyPart                     bool
+	draft                                                                  Part
+	pdfScanner                                                             *PDFScanner
+	autoSync                                                               autoSyncState
 
 	loadingSig, sortDescSig, inspectorSig, detailPinnedSig   *ui.Signal[bool]
 	lightThemeSig, formOpenSig, settingsOpenSig, syncOpenSig *ui.Signal[bool]
@@ -199,7 +199,7 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 		fileListOpenSig: ui.NewSignal(false), fileListStatusSig: ui.NewSignal(""), fileListSyncingSig: ui.NewSignal(false),
 		fileListRowsSig: ui.NewSignalFunc[[]fileRow](nil, nil), fileListCountSig: ui.NewSignal(0),
 		fileListDirCntSig: ui.NewSignal(0), searchVerSig: ui.NewSignal(0),
-		colWidthsSig: ui.NewSignal([7]float32{114, 240, 210, 114, 126, 52, 64}),
+		colWidthsSig: ui.NewSignal([7]float32{88, 220, 175, 96, 102, 36, 52}),
 		detailScroll: ui.NewScrollState(),
 	}
 	a.trayStatusSig.Set(a.trayStatusLine())
@@ -256,21 +256,76 @@ func (a *app) loadData(win *mygo.Window) {
 }
 
 func (a *app) applyLoaded(parts []*Part, books []WorkbookInfo, summary Summary, keepID int64, selFile, selSheet string) {
+	a.allParts, a.allBooks, a.allSummary = parts, books, summary
+	a.applyExcludedFilter(keepID, selFile, selSheet)
+}
+
+func (a *app) applyExcludedFilter(keepID int64, selFile, selSheet string) {
+	if selFile == "" {
+		if b := a.selectedBook(); b != nil {
+			selFile, selSheet = b.SourceFile, a.selectedSheet()
+		}
+	}
+	parts, books, summary := a.allParts, a.allBooks, a.allSummary
+	if len(a.cfg.ExcludedWorkbooks) > 0 && (len(parts) > 0 || len(books) > 0) {
+		exclCache := make(map[string]bool, len(books)+4)
+		isExcl := func(sf string) bool {
+			if sf == "" {
+				return false
+			}
+			if v, ok := exclCache[sf]; ok {
+				return v
+			}
+			v := isSourceFileExcluded(a.exeDir, sf, a.cfg.MasterlistPaths, a.cfg.ExcludedWorkbooks)
+			exclCache[sf] = v
+			return v
+		}
+		fParts := make([]*Part, 0, len(parts))
+		var sm Summary
+		sm.ImportDate = summary.ImportDate
+		for _, p := range parts {
+			if isExcl(p.SourceFile) {
+				continue
+			}
+			fParts = append(fParts, p)
+			sm.Total++
+			switch p.Status {
+			case "inactive":
+				sm.Inactive++
+			case "obsolete":
+				sm.Historical++
+			default:
+				sm.Active++
+			}
+		}
+		fBooks := make([]WorkbookInfo, 0, len(books))
+		for _, b := range books {
+			if isExcl(b.SourceFile) {
+				continue
+			}
+			fBooks = append(fBooks, b)
+			sm.Files++
+			sm.Sheets += len(b.Sheets)
+		}
+		parts, books, summary = fParts, fBooks, sm
+	}
 	a.parts, a.books, a.summary = parts, books, summary
 	a.summarySig.Set(summary)
 	a.booksSig.Set(books)
-	if selFile != "" {
+	if selFile != "" || a.workbookSel >= len(books) {
 		a.workbookSel, a.sheetSel = -1, -1
-		for i := range books {
-			if books[i].SourceFile == selFile {
-				a.workbookSel = i
-				for j, sh := range books[i].Sheets {
-					if sh.Name == selSheet {
-						a.sheetSel = j
-						break
+		if selFile != "" {
+			for i := range books {
+				if books[i].SourceFile == selFile {
+					a.workbookSel = i
+					for j, sh := range books[i].Sheets {
+						if sh.Name == selSheet {
+							a.sheetSel = j
+							break
+						}
 					}
+					break
 				}
-				break
 			}
 		}
 		a.workbookSelSig.Set(a.workbookSel)
@@ -654,10 +709,15 @@ func formatMatchBadge(kind matchKind, from, to, hiddenField, hiddenVal string) (
 	}
 }
 
-func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiStyle s.Attr) []ui.Span {
+func highlightSpans(text string, tokens []queryToken, extraTerms []string, exactStyle, fuzzyStyle s.Attr) []ui.Span {
 	if text == "" || len(tokens) == 0 {
 		return []ui.Span{{Text: text}}
 	}
+	const (
+		hlNone  uint8 = 0
+		hlFuzzy uint8 = 1
+		hlExact uint8 = 2
+	)
 	runeStarts := make([]int, 0, len(text)+1)
 	lowerRunes := make([]rune, 0, len(text))
 	for i, r := range text {
@@ -666,10 +726,17 @@ func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiSty
 	}
 	runeStarts = append(runeStarts, len(text))
 	nRunes := len(lowerRunes)
-	mark := make([]bool, nRunes)
+	mark := make([]uint8, nRunes)
 	anyMarked := false
 
-	markSub := func(needle string) bool {
+	setMark := func(idx int, level uint8) {
+		if level > mark[idx] {
+			mark[idx] = level
+			anyMarked = true
+		}
+	}
+
+	markSub := func(needle string, level uint8) bool {
 		if needle == "" {
 			return false
 		}
@@ -689,9 +756,9 @@ func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiSty
 			}
 			if ok {
 				for j := 0; j < nl; j++ {
-					mark[i+j] = true
+					setMark(i+j, level)
 				}
-				hit, anyMarked = true, true
+				hit = true
 			}
 		}
 		return hit
@@ -716,7 +783,7 @@ func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiSty
 	}
 
 	for _, tk := range tokens {
-		hit := markSub(tk.raw)
+		hit := markSub(tk.raw, hlExact)
 		if !hit && len(tk.norm) >= 3 {
 			buildNorm()
 			nr := []rune(tk.norm)
@@ -733,16 +800,16 @@ func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiSty
 					if ok {
 						lo, hi := normToOrig[i], normToOrig[i+nl-1]
 						for k := lo; k <= hi; k++ {
-							mark[k] = true
+							setMark(k, hlExact)
 						}
-						hit, anyMarked = true, true
+						hit = true
 					}
 				}
 			}
 		}
 		if !hit {
 			for _, syn := range tk.syns {
-				if markSub(syn) {
+				if markSub(syn, hlFuzzy) {
 					hit = true
 				}
 			}
@@ -767,9 +834,9 @@ func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiSty
 					w := string(lowerRunes[i:j])
 					if damerauLevenshtein(tk.norm, w, maxDist) <= maxDist {
 						for k := i; k < j; k++ {
-							mark[k] = true
+							setMark(k, hlFuzzy)
 						}
-						hit, anyMarked = true, true
+						hit = true
 					}
 				}
 				i = j
@@ -788,14 +855,13 @@ func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiSty
 			}
 			if ni == len(nr) {
 				for _, idx := range pos {
-					mark[idx] = true
+					setMark(idx, hlFuzzy)
 				}
-				anyMarked = true
 			}
 		}
 	}
 	for _, extra := range extraTerms {
-		markSub(extra)
+		markSub(extra, hlFuzzy)
 	}
 	if !anyMarked {
 		return []ui.Span{{Text: text}}
@@ -806,8 +872,11 @@ func highlightSpans(text string, tokens []queryToken, extraTerms []string, hiSty
 	for i := 1; i <= nRunes; i++ {
 		if i == nRunes || mark[i] != mark[start] {
 			sp := ui.Span{Text: text[runeStarts[start]:runeStarts[i]]}
-			if mark[start] {
-				sp.Style = hiStyle
+			switch mark[start] {
+			case hlExact:
+				sp.Style = exactStyle
+			case hlFuzzy:
+				sp.Style = fuzzyStyle
 			}
 			out = append(out, sp)
 			start = i
@@ -926,6 +995,8 @@ func (a *app) refreshResults(keepID int64) {
 		})
 	}
 
+	queryChanged := a.query != a.lastQuery
+	a.lastQuery = a.query
 	a.activeTokens = qTokens
 	a.matchInfo = matches
 	a.results, a.resultSel = filtered, -1
@@ -944,6 +1015,9 @@ func (a *app) refreshResults(keepID int64) {
 	a.filterVerSig.Set(a.filterVerSig.Peek() + 1)
 	if len(qTokens) > 0 || hadQuery {
 		a.searchVerSig.Set(a.searchVerSig.Peek() + 1)
+	}
+	if queryChanged && a.resultListEl != nil && len(filtered) > 0 {
+		a.resultListEl.ScrollTo(0, s.Start)
 	}
 }
 
@@ -985,12 +1059,26 @@ func compareNaturalBHS(a, b string) int {
 	return len(a) - len(b)
 }
 
+func isLeadingNineBHS(s string) bool {
+	s = strings.TrimSpace(s)
+	return len(s) > 0 && s[0] == '9'
+}
+
 func comparePartsOrdered(mode SortMode, desc bool, x, y *Part) int {
-	if mode == SortBHS && (x.bhsLower == "") != (y.bhsLower == "") {
-		if x.bhsLower == "" {
-			return 1
+	if mode == SortBHS {
+		if (x.bhsLower == "") != (y.bhsLower == "") {
+			if x.bhsLower == "" {
+				return 1
+			}
+			return -1
 		}
-		return -1
+		xNine, yNine := isLeadingNineBHS(x.bhsLower), isLeadingNineBHS(y.bhsLower)
+		if xNine != yNine {
+			if xNine {
+				return 1
+			}
+			return -1
+		}
 	}
 	c := compareParts(mode, x, y)
 	if desc {
@@ -1031,52 +1119,127 @@ func compareParts(mode SortMode, x, y *Part) int {
 func visualTextPx(s string, fontSize float32) float32 {
 	var units float32
 	for _, r := range s {
-		if r >= 0x2E80 {
+		switch {
+		case r >= 0x2E80:
 			units += 1.0
-		} else {
-			units += 0.56
+		case r >= 'A' && r <= 'Z':
+			units += 0.60
+		case r >= '0' && r <= '9':
+			units += 0.54
+		case r == ' ' || r == '.' || r == '-' || r == '/' || r == ',' || r == 'i' || r == 'l' || r == 'I':
+			units += 0.34
+		default:
+			units += 0.52
 		}
 	}
 	return units * fontSize
 }
 
-func percentile90(vals []float32, fallback float32) float32 {
+func percentileF(vals []float32, p float32, fallback float32) float32 {
 	if len(vals) == 0 {
 		return fallback
 	}
-	slices.Sort(vals)
-	return vals[int(float32(len(vals)-1)*0.90)]
+	return vals[int(float32(len(vals)-1)*p)]
 }
 
 func computeColumnWidths(availW float32, parts []*Part) [7]float32 {
 	const (
-		padH    float32 = 40
-		gaps    float32 = 72 // 6 gaps * 12px
-		pdfW    float32 = 52
-		statusW float32 = 64
-		minName float32 = 185
-		minSpec float32 = 165
+		padH    float32 = 24 // 12px left + 12px right
+		gaps    float32 = 48 // 6 gaps * 8px
+		pdfW    float32 = 36
+		statusW float32 = 52
 	)
-	n := min(len(parts), 240)
-	var bhsW, mfrW, sheetW []float32
+	minW := [5]float32{76, 136, 108, 64, 68}
+	maxIdeal := [5]float32{112, 340, 250, 128, 136}
+	maxCap := [5]float32{120, 560, 420, 172, 180}
+	fallbacks := [5]float32{88, 220, 172, 92, 98}
+
+	n := min(len(parts), 300)
+	var ideal, p98 [5]float32
 	if n > 0 {
-		bhsW, mfrW, sheetW = make([]float32, 0, n), make([]float32, 0, n), make([]float32, 0, n)
+		var cols [5][]float32
+		for c := range cols {
+			cols[c] = make([]float32, 0, n)
+		}
 		step := max(len(parts)/n, 1)
-		for i := 0; i < len(parts) && len(bhsW) < n; i += step {
+		for i := 0; i < len(parts) && len(cols[0]) < n; i += step {
 			p := parts[i]
-			bhsW = append(bhsW, visualTextPx(valueOr(p.BHSNo, "未编号"), 11.5)+16)
-			mfrW = append(mfrW, visualTextPx(valueOr(p.Manufacturer, "—"), 11.5)+16)
-			sheetW = append(sheetW, visualTextPx(p.SourceLabel(), 10.5)+16)
+			cols[0] = append(cols[0], visualTextPx(valueOr(p.BHSNo, "未编号"), 11.5)+10)
+			cols[1] = append(cols[1], visualTextPx(p.Name(), 12)+12)
+			cols[2] = append(cols[2], visualTextPx(valueOr(p.Spec, "—"), 11.5)+10)
+			cols[3] = append(cols[3], visualTextPx(valueOr(p.Manufacturer, "—"), 11.5)+10)
+			cols[4] = append(cols[4], visualTextPx(p.SourceLabel(), 10.5)+10)
+		}
+		for c := range cols {
+			slices.Sort(cols[c])
+			p90 := percentileF(cols[c], 0.90, fallbacks[c])
+			ideal[c] = min(max(p90, minW[c]), maxIdeal[c])
+			p98[c] = min(max(percentileF(cols[c], 0.98, ideal[c]), ideal[c]), maxCap[c])
+		}
+	} else {
+		ideal = fallbacks
+		p98 = fallbacks
+	}
+
+	budget := availW - (padH + gaps + pdfW + statusW)
+	var sumMin, sumIdeal float32
+	for c := range 5 {
+		sumMin += minW[c]
+		sumIdeal += ideal[c]
+	}
+
+	var w [5]float32
+	switch {
+	case budget <= sumMin:
+		w = minW
+	case budget < sumIdeal:
+		// Tight viewport: fit cleanly with zero horizontal waste, prioritizing Name & Spec.
+		extra := budget - sumMin
+		priority := [5]float32{0.9, 1.4, 1.25, 0.85, 0.8}
+		var totalDemand float32
+		var demand [5]float32
+		for c := range 5 {
+			demand[c] = max(ideal[c]-minW[c], 0) * priority[c]
+			totalDemand += demand[c]
+		}
+		for c := range 5 {
+			w[c] = minW[c]
+			if totalDemand > 0 {
+				w[c] += extra * (demand[c] / totalDemand)
+			}
+		}
+	default:
+		// Surplus viewport: first uncover real truncated content (p98 > ideal), then share by content weight.
+		w = ideal
+		rem := budget - sumIdeal
+		var needSum float32
+		var need [5]float32
+		for c := range 5 {
+			need[c] = max(p98[c]-w[c], 0)
+			needSum += need[c]
+		}
+		if needSum > 0 && rem > 0 {
+			give := min(rem, needSum)
+			for c := range 5 {
+				w[c] += give * (need[c] / needSum)
+			}
+			rem -= give
+		}
+		if rem > 0 {
+			// Share remaining space proportionally to actual content length of Name & Spec (and a touch of Mfr/Sheet).
+			weights := [5]float32{0, max(ideal[1], 100) * 1.15, max(ideal[2], 80) * 0.95, max(ideal[3], 40) * 0.25, max(ideal[4], 40) * 0.25}
+			var wSum float32
+			for c := range 5 {
+				wSum += weights[c]
+			}
+			for c := range 5 {
+				if wSum > 0 && weights[c] > 0 {
+					w[c] += rem * (weights[c] / wSum)
+				}
+			}
 		}
 	}
-	cBHS := min(max(percentile90(bhsW, 114), 108), 136)
-	cMfr := min(max(percentile90(mfrW, 112), 96), 152)
-	cSheet := min(max(percentile90(sheetW, 122), 104), 168)
-
-	flex := max(availW-(padH+gaps+cBHS+cMfr+cSheet+pdfW+statusW), minName+minSpec)
-	cName := max(flex*0.52, minName)
-	cSpec := max(flex-cName, minSpec)
-	return [7]float32{cBHS, cName, cSpec, cMfr, cSheet, pdfW, statusW}
+	return [7]float32{w[0], w[1], w[2], w[3], w[4], pdfW, statusW}
 }
 
 func (a *app) setSort(label string) {
@@ -1347,7 +1510,9 @@ func (a *app) savePathsSettings(dsText, mlText, exclText, readerText string) str
 	if len(mlPaths) == 0 {
 		mlPaths = []string{`..\Masterlist`, `Masterlist`}
 	}
-	a.cfg.MasterlistPaths, a.cfg.ExcludedWorkbooks = mlPaths, cleanPathList(strings.Split(exclText, "\n"))
+	exclPaths := cleanPathList(strings.Split(exclText, "\n"))
+	exclChanged := !slices.EqualFunc(a.cfg.ExcludedWorkbooks, exclPaths, strings.EqualFold) || !slices.EqualFunc(a.cfg.MasterlistPaths, mlPaths, strings.EqualFold)
+	a.cfg.MasterlistPaths, a.cfg.ExcludedWorkbooks = mlPaths, exclPaths
 	if reader := strings.TrimSpace(readerText); reader != "" {
 		if !filepath.IsAbs(reader) {
 			reader = filepath.Join(a.exeDir, reader)
@@ -1365,6 +1530,9 @@ func (a *app) savePathsSettings(dsText, mlText, exclText, readerText string) str
 	if err := saveConfig(a.exeDir, a.cfg); err != nil {
 		return "保存配置文件失败: " + err.Error()
 	}
+	if exclChanged && (len(a.allParts) > 0 || len(a.allBooks) > 0) {
+		a.applyExcludedFilter(0, "", "")
+	}
 	a.applyTraySetting()
 	if pathsChanged {
 		a.pdfScanner.SetPaths(dsPaths)
@@ -1378,34 +1546,35 @@ func (a *app) savePathsSettings(dsText, mlText, exclText, readerText string) str
 	return ""
 }
 
-func (a *app) ensureLocalWorkbook(filename string) (string, error) {
+func (a *app) resolveWorkbookForOpen(filename string) (path string, isSource bool, err error) {
+	if src := resolveSourceExcelPath(a.exeDir, filename, a.cfg.MasterlistPaths); src != "" {
+		return src, true, nil
+	}
 	if local := localWorkbookFor(a.exeDir, filename); local != "" {
-		return local, nil
+		return local, false, nil
 	}
-	for _, src := range resolveAllExcelPaths(a.exeDir, filename, a.cfg.MasterlistPaths) {
-		dst := localWorkbookPath(a.exeDir, filename)
-		if err := copyFileAtomic(src, dst); err != nil {
-			return "", fmt.Errorf("复制原表副本失败: %w", err)
-		}
-		return dst, nil
-	}
-	return "", fmt.Errorf("未在原表目录中找到文件：%s，请先配置原表路径", filename)
+	return "", false, fmt.Errorf("未在原表目录中找到源文件：%s，请检查原表路径配置", filename)
 }
 
 func (a *app) openExcelFile(filename string) {
-	if _, err := a.ensureLocalWorkbook(filename); err != nil {
+	target, isSource, err := a.resolveWorkbookForOpen(filename)
+	if err != nil {
 		a.toast(err.Error())
 		return
 	}
-	if err := openWorkbookInExcel(a.exeDir, filename, a.cfg.ExcelPassword, a.cfg.OpenExcelPassword); err != nil {
+	if err := openPathInExcel(target, a.cfg.ExcelPassword, a.cfg.OpenExcelPassword); err != nil {
 		a.toast("打开 Excel 失败: " + err.Error())
 		return
 	}
-	a.toast("已打开本地副本: " + filename)
+	if isSource {
+		a.toast("已打开原表源文件: " + filename)
+	} else {
+		a.toast("源文件暂不可达，已打开本地副本: " + filename)
+	}
 }
 
 func (a *app) locateExcelFile(filename string) {
-	resolved, err := a.ensureLocalWorkbook(filename)
+	resolved, _, err := a.resolveWorkbookForOpen(filename)
 	if err != nil {
 		a.toast(err.Error())
 		return
@@ -1429,7 +1598,7 @@ func (a *app) triggerSync(dryRun bool) {
 				return
 			}
 			a.syncResultSig.Set(res)
-			if !dryRun && (res.NewPartsAdded > 0 || res.UpdatedParts > 0) {
+			if !dryRun && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0) {
 				_ = a.reload(0)
 			}
 		})
@@ -1563,7 +1732,7 @@ func (a *app) setupTray() {
 	if len(ic) == 0 {
 		ic = appIconBytes
 	}
-	if !a.cfg.TrayEnabled || len(ic) == 0 {
+	if !a.cfg.TrayEnabled || len(ic) == 0 || (!a.appReady && !mygo.App.IsReady()) {
 		return
 	}
 	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "bhs-masterlist", Icon: ic, ToolTip: "电气柜器件库 · " + formatInt(a.summary.Total) + " 件", Menu: a.buildTrayMenu()})

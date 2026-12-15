@@ -36,6 +36,7 @@ type SyncResult struct {
 	UpdatedParts      int      `json:"updated_parts"`
 	UnchangedParts    int      `json:"unchanged_parts"`
 	ManualPreserved   int      `json:"manual_preserved"`
+	ExcludedPruned    int      `json:"excluded_pruned"`
 	Errors            []string `json:"errors"`
 	SummaryMessage    string   `json:"summary_message"`
 	DryRun            bool     `json:"dry_run"`
@@ -521,22 +522,80 @@ func collectWorkbooks(exeDir string, paths, excluded []string) (map[string]strin
 	return files, skipped, notes
 }
 
+func normalizeExcludeEntry(exeDir, raw string) (entry string, isExcelFile, hasSep bool) {
+	s := strings.Trim(os.ExpandEnv(expandWindowsEnv(strings.TrimSpace(raw))), `"'`)
+	if s == "" {
+		return "", false, false
+	}
+	hasSep = strings.ContainsAny(s, `/\`)
+	if !hasSep {
+		return s, true, false
+	}
+	s = filepath.Clean(s)
+	if !filepath.IsAbs(s) && !strings.HasPrefix(s, `\\`) {
+		s = filepath.Clean(filepath.Join(exeDir, s))
+	}
+	ext := strings.ToLower(filepath.Ext(s))
+	isExcelFile = ext == ".xlsx" || ext == ".xlsm" || ext == ".xls"
+	return s, isExcelFile, true
+}
+
 func workbookExcluded(exeDir, name, fullPath string, excluded []string) bool {
 	lowerFull := strings.ToLower(filepath.Clean(fullPath))
+	stem := normalizeSourceStem(name)
 	for _, raw := range excluded {
-		entry := strings.TrimSpace(raw)
+		entry, _, hasSep := normalizeExcludeEntry(exeDir, raw)
 		if entry == "" {
 			continue
 		}
-		if strings.EqualFold(filepath.Base(entry), name) && !strings.ContainsAny(entry, `/\`) {
-			return true
-		}
-		entry = filepath.Clean(entry)
-		if !filepath.IsAbs(entry) && !strings.HasPrefix(entry, `\`) {
-			entry = filepath.Join(exeDir, entry)
+		if !hasSep {
+			if strings.EqualFold(entry, name) || normalizeSourceStem(entry) == stem {
+				return true
+			}
+			continue
 		}
 		le := strings.ToLower(entry)
-		if lowerFull == le || strings.HasPrefix(lowerFull, le+`\`) {
+		if lowerFull == le || strings.HasPrefix(lowerFull, le+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSourceFileExcluded(exeDir, sourceFile string, masterlistPaths, excluded []string) bool {
+	sourceFile = strings.TrimSpace(sourceFile)
+	if sourceFile == "" || len(excluded) == 0 {
+		return false
+	}
+	base := filepath.Base(sourceFile)
+	stem := normalizeSourceStem(base)
+	for _, raw := range excluded {
+		entry, isFile, hasSep := normalizeExcludeEntry(exeDir, raw)
+		if entry == "" {
+			continue
+		}
+		if !hasSep {
+			if strings.EqualFold(entry, base) || normalizeSourceStem(entry) == stem {
+				return true
+			}
+			continue
+		}
+		if isFile {
+			if strings.EqualFold(filepath.Base(entry), base) || normalizeSourceStem(entry) == stem {
+				return true
+			}
+		}
+	}
+	cands := resolveAllExcelPaths(exeDir, base, masterlistPaths)
+	if len(cands) > 0 {
+		allExcluded := true
+		for _, c := range cands {
+			if !workbookExcluded(exeDir, filepath.Base(c), c, excluded) {
+				allExcluded = false
+				break
+			}
+		}
+		if allExcluded {
 			return true
 		}
 	}
@@ -651,56 +710,88 @@ func fileSHA256(path string) (string, error) {
 
 var shellOpenPath = func(path string) error { return mygo.Shell.OpenPath(path) }
 
+func openPathInExcel(path, password string, usePassword bool) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("未找到原表文件")
+	}
+	if usePassword && password != "" {
+		if err := openInExcelWithPassword(path, password); err == nil {
+			return nil
+		}
+	}
+	return shellOpenPath(path)
+}
+
 func openWorkbookInExcel(exeDir, fileName, password string, usePassword bool) error {
 	path := localWorkbookFor(exeDir, fileName)
 	if path == "" {
 		return fmt.Errorf("本地还没有这份原表的副本，请先同步原表")
 	}
-	if usePassword && password != "" && openInExcelWithPassword(path, password) == nil {
-		return nil
-	}
-	return shellOpenPath(path)
+	return openPathInExcel(path, password, usePassword)
 }
 
 func openInExcelWithPassword(path, password string) error {
+	_, err := openWorkbookCOM(path, password, false)
+	return err
+}
+
+func openWorkbookCOM(path, password string, closeAfter bool) (readOnly bool, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
 	defer ole.CoUninitialize()
 	unknown, err := oleutil.CreateObject("Excel.Application")
 	if err != nil {
-		return fmt.Errorf("Excel 不可用: %w", err)
+		return false, fmt.Errorf("Excel 不可用: %w", err)
 	}
 	defer unknown.Release()
 	excel, err := unknown.QueryInterface(ole.IID_IDispatch)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer excel.Release()
 	_, _ = oleutil.PutProperty(excel, "Visible", false)
 	_, _ = oleutil.PutProperty(excel, "DisplayAlerts", false)
 	wbVar, err := oleutil.GetProperty(excel, "Workbooks")
 	if err != nil {
-		return fmt.Errorf("无法取得 Excel 工作簿集合: %w", err)
+		return false, fmt.Errorf("无法取得 Excel 工作簿集合: %w", err)
 	}
 	books := wbVar.ToIDispatch()
 	if books == nil {
-		return fmt.Errorf("Excel 未返回工作簿集合")
+		return false, fmt.Errorf("Excel 未返回工作簿集合")
 	}
 	defer books.Release()
 	var opened *ole.VARIANT
 	if password != "" {
-		opened, err = oleutil.CallMethod(books, "Open", path, nil, true, nil, password)
+		// Workbooks.Open(Filename, UpdateLinks, ReadOnly, Format, Password, WriteResPassword, IgnoreReadOnlyRecommended)
+		opened, err = oleutil.CallMethod(books, "Open", path, nil, false, nil, password, password, true)
+		if err != nil {
+			opened, err = oleutil.CallMethod(books, "Open", path, nil, true, nil, password, password, true)
+		}
 	} else {
-		opened, err = oleutil.CallMethod(books, "Open", path, nil, true, nil, nil, nil, true, nil, nil, true, false, nil, false, false, nil)
+		opened, err = oleutil.CallMethod(books, "Open", path, nil, false, nil, nil, nil, true)
 	}
 	if err != nil {
-		return err
+		return false, err
+	}
+	if wb := opened.ToIDispatch(); wb != nil {
+		if ro, roErr := oleutil.GetProperty(wb, "ReadOnly"); roErr == nil {
+			readOnly, _ = ro.Value().(bool)
+			ro.Clear()
+		}
+		if closeAfter {
+			_, _ = oleutil.CallMethod(wb, "Close", false)
+		}
+		wb.Release()
 	}
 	opened.Clear()
+	if closeAfter {
+		_, _ = oleutil.CallMethod(excel, "Quit")
+		return readOnly, nil
+	}
 	_ = oleutil.MustPutProperty(excel, "DisplayAlerts", true)
 	_, err = oleutil.PutProperty(excel, "Visible", true)
-	return err
+	return readOnly, err
 }
 
 // High-performance in-memory diffing + SHA-256 fingerprint + batched single-transaction sync.
@@ -797,10 +888,40 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 	res := &SyncResult{DryRun: dryRun}
 	now := time.Now().Format(time.RFC3339)
 
+	var stmts []sqlite.Statement
+	var toInsert []*Part
+	anyChanged := false
+
+	if !dryRun && len(excluded) > 0 {
+		if rows, err := store.db.Query(ctx, `SELECT DISTINCT source_file FROM parts WHERE source_file<>'' UNION SELECT DISTINCT source_file FROM source_sheets WHERE source_file<>''`); err == nil {
+			for _, v := range rows.Values {
+				sf := asStr(v, 0)
+				if isSourceFileExcluded(exeDir, sf, paths, excluded) {
+					stem := normalizeSourceStem(sf)
+					stmts = append(stmts,
+						sqlite.Statement{SQL: `DELETE FROM parts WHERE source_file=? AND origin<>'manual'`, Args: []any{sf}},
+						sqlite.Statement{SQL: `DELETE FROM source_sheets WHERE source_file=?`, Args: []any{sf}},
+						sqlite.Statement{SQL: `DELETE FROM meta WHERE key=?`, Args: []any{"wb_fp:" + stem}},
+					)
+					if local := localWorkbookFor(exeDir, sf); local != "" {
+						_ = os.Remove(local)
+					}
+					res.ExcludedPruned++
+					anyChanged = true
+				}
+			}
+		}
+	}
+
 	files, skipped, notes := collectWorkbooks(exeDir, paths, excluded)
 	res.FilesSkipped = skipped
 	res.Errors = append(res.Errors, notes...)
 	if len(files) == 0 {
+		if !dryRun && len(stmts) > 0 {
+			if _, err := store.db.Transaction(ctx, stmts); err != nil {
+				return res, err
+			}
+		}
 		res.SummaryMessage = "未检索到 Master E-list_*.xlsx / *.xls 原表，请检查原表路径设置。"
 		return res, nil
 	}
@@ -828,10 +949,6 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 		names = append(names, name)
 	}
 	slices.Sort(names)
-
-	var stmts []sqlite.Statement
-	var toInsert []*Part
-	anyChanged := false
 
 	for _, fileName := range names {
 		stem := normalizeSourceStem(fileName)
@@ -1039,7 +1156,7 @@ func (a *app) runAutoSync() {
 			a.autoSync.mu.Lock()
 			a.autoSync.jobRunning = false
 			a.autoSync.mu.Unlock()
-			if err == nil && (res.NewPartsAdded > 0 || res.UpdatedParts > 0) {
+			if err == nil && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0) {
 				_ = a.reload(0)
 			}
 		})

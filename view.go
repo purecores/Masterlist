@@ -14,25 +14,26 @@ func stBorder(w float32, c s.Color) s.Attr { return s.Of(s.BorderWidth(w), s.Bor
 func stSize(w, h float32) s.Attr           { return s.Of(s.Width(w), s.Height(h)) }
 
 var (
-	stCenter    = s.Of(s.Align(s.Center), s.Justify(s.Center))
-	stFill      = s.Of(s.Width(s.Fill), s.Height(s.Fill))
-	stFillH     = s.Height(s.Fill)
-	stModalCard = s.Of(s.Padding(20, 24), s.Gap(14), s.Radius(10), s.Background(cMainBg), stBorder(1, cBorderStrong), s.Shadow(s.BoxShadow{Y: 24, Blur: 64, Color: cModalShadow}))
-	stIconBtn   = s.Of(stSize(28, 28), s.Radius(6), stCenter, s.TextColor(cTextMuted), s.Hover(s.Background(cSurfaceHover), s.TextColor(cText)))
-	stQuietBtn  = s.Of(s.Height(30), s.Padding(0, 8), s.Gap(6), s.Radius(6), s.Align(s.Center), s.TextColor(cTextMuted), s.Hover(s.Background(cSurfaceHover), s.TextColor(cText)))
-	stLink      = s.Of(s.Height(22), s.Padding(0, 3), s.Radius(4), s.Align(s.Center), s.TextColor(cAccent), s.Hover(s.TextColor(cAccentHover)))
-	stSecLabel  = s.Of(s.FontSize(11.5), s.FontWeight(600), s.TextColor(cTextMuted), s.SingleLine(true))
-	stMeta      = s.Of(s.FontSize(10), s.TextColor(cTextFaint), s.SingleLine(true))
-	stColHdr    = s.Of(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextFaint), s.SingleLine(true))
-	stRowBase   = s.Of(s.Height(40), s.Padding(0, 20), s.Gap(12), s.Align(s.Center))
-	stDiv       = s.Rule{Width: 1, Color: cBorderSubtle}
-	stTitle     = s.Of(s.FontSize(17), s.FontWeight(600), s.TextColor(cText))
-	stSub       = s.Of(s.FontSize(11.5), s.TextColor(cTextMuted))
-	stErrBox    = s.Of(s.FontSize(11), s.TextColor(cDangerText), s.Padding(5, 8), s.Radius(4), s.Background(cDangerBg))
-	stSetTitle  = s.Of(s.FontSize(12), s.FontWeight(600), s.TextColor(cText))
-	stSetDesc   = s.Of(s.FontSize(10.5), s.TextColor(cTextMuted), s.Wrap(true))
-	stMatchHi   = s.Of(s.Background(cMatchBg), s.TextColor(cMatchText), s.FontWeight(600), s.Padding(0, 1.5), s.Radius(2.5))
-	stMatchPill = s.Of(s.Height(18), s.Padding(0, 5), s.Radius(9), s.Background(cMatchFuzzyBg), s.Align(s.Center), s.NoShrink(true))
+	stCenter     = s.Of(s.Align(s.Center), s.Justify(s.Center))
+	stFill       = s.Of(s.Width(s.Fill), s.Height(s.Fill))
+	stFillH      = s.Height(s.Fill)
+	stModalCard  = s.Of(s.Padding(20, 24), s.Gap(14), s.Radius(10), s.Background(cMainBg), stBorder(1, cBorderStrong), s.Shadow(s.BoxShadow{Y: 24, Blur: 64, Color: cModalShadow}))
+	stIconBtn    = s.Of(stSize(28, 28), s.Radius(6), stCenter, s.TextColor(cTextMuted), s.Hover(s.Background(cSurfaceHover), s.TextColor(cText)))
+	stQuietBtn   = s.Of(s.Height(30), s.Padding(0, 8), s.Gap(6), s.Radius(6), s.Align(s.Center), s.TextColor(cTextMuted), s.Hover(s.Background(cSurfaceHover), s.TextColor(cText)))
+	stLink       = s.Of(s.Height(22), s.Padding(0, 3), s.Radius(4), s.Align(s.Center), s.TextColor(cAccent), s.Hover(s.TextColor(cAccentHover)))
+	stSecLabel   = s.Of(s.FontSize(11.5), s.FontWeight(600), s.TextColor(cTextMuted), s.SingleLine(true))
+	stMeta       = s.Of(s.FontSize(10), s.TextColor(cTextFaint), s.SingleLine(true))
+	stColHdr     = s.Of(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextFaint), s.SingleLine(true))
+	stRowBase    = s.Of(s.Height(32), s.Padding(0, 12), s.Gap(8), s.Align(s.Center))
+	stDiv        = s.Rule{Width: 1, Color: cBorderSubtle}
+	stTitle      = s.Of(s.FontSize(17), s.FontWeight(600), s.TextColor(cText))
+	stSub        = s.Of(s.FontSize(11.5), s.TextColor(cTextMuted))
+	stErrBox     = s.Of(s.FontSize(11), s.TextColor(cDangerText), s.Padding(5, 8), s.Radius(4), s.Background(cDangerBg))
+	stSetTitle   = s.Of(s.FontSize(12), s.FontWeight(600), s.TextColor(cText))
+	stSetDesc    = s.Of(s.FontSize(10.5), s.TextColor(cTextMuted), s.Wrap(true))
+	stMatchExact = s.Of(s.Background(cMatchBg), s.TextColor(cMatchText), s.FontWeight(600), s.Padding(0, 1.5), s.Radius(2.5))
+	stMatchFuzzy = s.Of(s.Background(cMatchFuzzyBg), s.TextColor(cMatchFuzzyTx), s.FontWeight(600), s.DottedUnderline(true), s.DecorationColor(cMatchFuzzyTx), s.Padding(0, 1.5), s.Radius(2.5))
+	stMatchPill  = s.Of(s.Height(17), s.Padding(0, 5), s.Radius(8.5), s.Background(cMatchFuzzyBg), s.Align(s.Center), s.NoShrink(true))
 )
 
 var resultColumns = []struct {
@@ -108,6 +109,7 @@ func (a *app) view() {
 	})
 	ui.Effect(func() { c.SetZoom(float32(clampFontScale(a.fontScaleSig.Get()))) })
 	ui.Watch(func() [7]float32 {
+		_ = a.searchVerSig.Get()
 		avail := c.Size().Get().Width - 228
 		if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() > 0) {
 			avail -= 336
@@ -449,20 +451,28 @@ func (a *app) scopeStrip() {
 				}).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.SingleLine(true))
 			})
 			ui.Show(func() bool { _ = a.searchVerSig.Get(); return len(a.activeTokens) > 0 }, func() {
-				ui.ButtonBase().Label("清除搜索").Tooltip("点击清除搜索关键词").OnClick(func() {
-					a.query = ""
-					a.querySig.Set("")
-					a.refreshResults(0)
-				}).Style(s.Height(22), s.Padding(0, 8), s.Gap(5), s.Radius(11), s.Background(cMatchBg), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-					ui.Box().Style(stSize(5, 5), s.Radius(2.5), s.Background(cWarning))
-					ui.Text(func() string {
-						_, _ = a.searchVerSig.Get(), a.resultsSig.Get()
-						return fmt.Sprintf("搜索 \"%s\" · 命中 %s 件 · 按相关度排序", truncateSnippet(a.query, 24), formatInt(len(a.results)))
-					}).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cMatchText), s.SingleLine(true))
-					if ic := icon("x"); ic != nil {
-						ui.Icon(ic).Style(s.FontSize(9), s.TextColor(cMatchText))
-					}
-				})
+				hrow(func() {
+					ui.ButtonBase().Label("清除搜索").Tooltip("点击清除搜索关键词").OnClick(func() {
+						a.query = ""
+						a.querySig.Set("")
+						a.refreshResults(0)
+						a.detailScroll.ScrollTo(0, 0)
+					}).Style(s.Height(22), s.Padding(0, 8), s.Gap(5), s.Radius(11), s.Background(cMatchBg), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						ui.Box().Style(stSize(5, 5), s.Radius(2.5), s.Background(cWarning))
+						ui.Text(func() string {
+							_, _ = a.searchVerSig.Get(), a.resultsSig.Get()
+							return fmt.Sprintf("搜索 \"%s\" · 命中 %s 件 · 按相关度排序", truncateSnippet(a.query, 24), formatInt(len(a.results)))
+						}).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cMatchText), s.SingleLine(true))
+						if ic := icon("x"); ic != nil {
+							ui.Icon(ic).Style(s.FontSize(9), s.TextColor(cMatchText))
+						}
+					})
+					ui.Spans([]ui.Span{
+						{Text: "全字", Style: stMatchExact},
+						{Text: "  "},
+						{Text: "模糊", Style: stMatchFuzzy},
+					}).Style(s.FontSize(10), s.TextColor(cTextFaint), s.NoShrink(true), s.SingleLine(true))
+				}, s.Align(s.Center), s.Gap(8), s.NoShrink(true))
 			})
 			ui.Spacer()
 			ui.Dynamic(func() {
@@ -507,7 +517,7 @@ func (a *app) matchSpans(partID int64, text string) func() []ui.Span {
 		if a.matchInfo != nil {
 			extra = a.matchInfo[partID].extraTerms
 		}
-		return highlightSpans(text, a.activeTokens, extra, stMatchHi)
+		return highlightSpans(text, a.activeTokens, extra, stMatchExact, stMatchFuzzy)
 	}
 }
 
@@ -529,9 +539,9 @@ func (a *app) catalogBody() {
 		}, func() {
 			head := a.tableHeader()
 			a.resultListEl = ui.List(a.resultsSig, func(p *Part) int64 { return p.ID }, a.resultRow).
-				Select(a.selectedIDSig).RowHeight(40).RowWidth(func() float64 {
+				Select(a.selectedIDSig).RowHeight(32).RowWidth(func() float64 {
 				w := a.colWidthsSig.Get()
-				return float64(112 + w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6])
+				return float64(72 + w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6])
 			}).
 				RowLabel(func(p *Part) string { return p.BHSNo + " " + p.Name() }).
 				OnActivate(func(_ *Part) { a.openEdit() }).ScrollWith(head).Label("器件列表").Style(s.Grow(1))
@@ -582,7 +592,7 @@ func (a *app) tableHeader() ui.Element {
 				})
 			})
 		}
-	}, s.Height(34), s.Padding(0, 20), s.Gap(12), s.Align(s.Center), s.Overflow(s.Clip), s.BorderWidth(1, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cMainBg))
+	}, s.Height(30), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), s.Overflow(s.Clip), s.BorderWidth(1, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cMainBg))
 }
 
 func (a *app) resultRow(p *Part, row ui.ListRow) {
@@ -817,8 +827,8 @@ func (a *app) sourceCard(p *Part) {
 			ui.Spans(a.matchSpans(p.ID, sh)).Style(stMeta)
 		})
 		hrow(func() {
-			accentLink("打开本地副本", func() { a.openExcelFile(p.SourceFile) })
-			accentLink("定位副本", func() { a.locateExcelFile(p.SourceFile) })
+			accentLink("打开原表", func() { a.openExcelFile(p.SourceFile) })
+			accentLink("定位原表", func() { a.locateExcelFile(p.SourceFile) })
 			if multiSheet {
 				accentLink("下一个工作表", func() { a.stepSheet(1) })
 			}
@@ -1032,7 +1042,7 @@ func (a *app) settingsExcelTab(mlSig, exSig *ui.Signal[string]) {
 	vcol(func() {
 		ui.Field("原表目录（每行一条）", func() { ui.TextArea(mlSig).Style(s.Height(90)) })
 		ui.Field("排除的原表（每行一个文件名或完整路径，也可填目录排除其下全部原表）", func() { ui.TextArea(exSig).Style(s.Height(72)) })
-		ui.Text("排除项不参与导入，也不会下载到本地副本。").Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Wrap(true))
+		ui.Text("排除项立即从左侧列表隐藏，不参与导入，同步时也会清理已导入的对应记录。").Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Wrap(true))
 		ui.Text("当前原表路径检测与 Excel 文件数:").Style(s.FontSize(10.5), s.FontWeight(700), s.TextColor(cTextFaint))
 		ui.Dynamic(func() {
 			statuses := checkExcelDirStatuses(a.exeDir, strings.Split(mlSig.Get(), "\n"))
@@ -1129,7 +1139,7 @@ func (a *app) settingsGeneralTab(readerSig *ui.Signal[string]) {
 
 		ui.Text("原始表格").Style(stSecLabel, s.Margin(6, 0, 0, 0))
 		ui.Column().Dividers(stDiv).Children(func() {
-			sSwitch("使用密码打开原表", "原表设置了编辑密码时，用已保存的密码通过 Excel 打开本地副本，不再弹密码框。", pwdOnSig, func() {
+			sSwitch("使用密码打开原表", "原表设置了打开/编辑密码时，用已保存的密码通过 Excel 直接打开原表源文件，不再弹密码框。", pwdOnSig, func() {
 				a.cfg.OpenExcelPassword = pwdOnSig.Peek()
 				_ = saveConfig(a.exeDir, a.cfg)
 			})

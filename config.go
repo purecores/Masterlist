@@ -221,6 +221,29 @@ func resolveAllExcelPaths(exeDir, fileName string, paths []string) []string {
 	return out
 }
 
+func resolveSourceExcelPath(exeDir, fileName string, paths []string) string {
+	fileName = strings.TrimSpace(fileName)
+	if fileName == "" {
+		return ""
+	}
+	if hits := resolveAllExcelPaths(exeDir, fileName, paths); len(hits) > 0 {
+		return hits[0]
+	}
+	stem := strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName))
+	for _, p := range paths {
+		dir := resolveConfiguredDir(exeDir, p)
+		if dir == "" {
+			continue
+		}
+		for _, ext := range []string{".xlsx", ".xlsm", ".xls"} {
+			if c := filepath.Join(dir, stem+ext); fileExists(c) {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
 type DirCountStatus struct {
 	ConfiguredPath, ResolvedPath string
 	Exists                       bool
@@ -331,9 +354,9 @@ var (
 	cWarning      = s.LightDark(s.Hex("#8A5A12"), s.Hex("#D9A441"))
 	cWarningText  = s.LightDark(s.Hex("#744A0C"), s.Hex("#EBC16E"))
 	cWarningBg    = s.LightDark(s.RGBA(138, 90, 18, 0.10), s.RGBA(217, 164, 65, 0.12))
-	cMatchBg      = s.LightDark(s.Hex("#FDE68A"), s.RGBA(234, 179, 8, 0.28))
+	cMatchBg      = s.LightDark(s.Hex("#FDE68A"), s.RGBA(234, 179, 8, 0.32))
 	cMatchText    = s.LightDark(s.Hex("#78350F"), s.Hex("#FEF08A"))
-	cMatchFuzzyBg = s.LightDark(s.RGBA(22, 79, 140, 0.11), s.RGBA(107, 166, 242, 0.18))
+	cMatchFuzzyBg = s.LightDark(s.RGBA(22, 79, 140, 0.14), s.RGBA(96, 165, 250, 0.24))
 	cMatchFuzzyTx = s.LightDark(s.Hex("#164F8C"), s.Hex("#93C5FD"))
 	cDanger       = s.LightDark(s.Hex("#9B2C24"), s.Hex("#D96A62"))
 	cDangerText   = s.LightDark(s.Hex("#7F221B"), s.Hex("#EE9189"))

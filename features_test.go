@@ -449,31 +449,45 @@ func TestComputeColumnWidths(t *testing.T) {
 
 func TestFuzzySearchMatchHighlightsAndBadges(t *testing.T) {
 	var noStyle s.Attr
-	highlightedTexts := func(spans []ui.Span) []string {
+	textsWithStyle := func(spans []ui.Span, want s.Attr) []string {
 		var out []string
 		for _, sp := range spans {
-			if sp.Style != noStyle {
+			if sp.Style == want {
 				out = append(out, sp.Text)
 			}
 		}
 		return out
 	}
 
-	// 1. Direct, separator-normalized, synonym, typo, and subsequence span highlighting.
-	if sp := highlightSpans("Siemens 断路器", nil, nil, stMatchHi); len(sp) != 1 || sp[0].Style != noStyle {
+	// 1. Exact vs Fuzzy highlight separation.
+	if sp := highlightSpans("Siemens 断路器", nil, nil, stMatchExact, stMatchFuzzy); len(sp) != 1 || sp[0].Style != noStyle {
 		t.Fatalf("empty tokens must return single unstyled span, got %+v", sp)
 	}
-	if hi := highlightedTexts(highlightSpans("2002-6301 端子", parseQueryTokens("20026301"), nil, stMatchHi)); !slices.Equal(hi, []string{"2002-6301"}) {
-		t.Errorf("separator-normalized highlight = %v, want [2002-6301]", hi)
+	// Direct / separator-normalized match uses stMatchExact.
+	spNorm := highlightSpans("2002-6301 端子", parseQueryTokens("20026301"), nil, stMatchExact, stMatchFuzzy)
+	if hi := textsWithStyle(spNorm, stMatchExact); !slices.Equal(hi, []string{"2002-6301"}) {
+		t.Errorf("separator-normalized exact highlight = %v, want [2002-6301]", hi)
 	}
-	if hi := highlightedTexts(highlightSpans("微型断路器 3P", parseQueryTokens("mcb"), []string{"断路器"}, stMatchHi)); !slices.Equal(hi, []string{"断路器"}) {
-		t.Errorf("synonym highlight = %v, want [断路器]", hi)
+	if hi := textsWithStyle(spNorm, stMatchFuzzy); len(hi) != 0 {
+		t.Errorf("separator-normalized should not use fuzzy style, got %v", hi)
 	}
-	if hi := highlightedTexts(highlightSpans("Siemens AG", parseQueryTokens("simens"), []string{"siemens"}, stMatchHi)); !slices.Equal(hi, []string{"Siemens"}) {
-		t.Errorf("typo highlight = %v, want [Siemens]", hi)
+	// Synonym match uses stMatchFuzzy.
+	spSyn := highlightSpans("微型断路器 3P", parseQueryTokens("mcb"), []string{"断路器"}, stMatchExact, stMatchFuzzy)
+	if hi := textsWithStyle(spSyn, stMatchFuzzy); !slices.Equal(hi, []string{"断路器"}) {
+		t.Errorf("synonym fuzzy highlight = %v, want [断路器]", hi)
 	}
-	if hi := highlightedTexts(highlightSpans("3RV2011-1AA10", parseQueryTokens("3r211"), nil, stMatchHi)); len(hi) == 0 {
-		t.Errorf("subsequence highlight expected non-empty spans for 3r211 in 3RV2011-1AA10")
+	// Typo + exact mixed in the same string: "simens 接触器" highlights Siemens (fuzzy) and 接触器 (exact).
+	spMix := highlightSpans("Siemens 交流接触器", parseQueryTokens("simens 接触器"), []string{"siemens"}, stMatchExact, stMatchFuzzy)
+	if hi := textsWithStyle(spMix, stMatchExact); !slices.Equal(hi, []string{"接触器"}) {
+		t.Errorf("mixed exact highlight = %v, want [接触器]", hi)
+	}
+	if hi := textsWithStyle(spMix, stMatchFuzzy); !slices.Equal(hi, []string{"Siemens"}) {
+		t.Errorf("mixed fuzzy highlight = %v, want [Siemens]", hi)
+	}
+	// Subsequence match uses stMatchFuzzy.
+	spSub := highlightSpans("3RV2011-1AA10", parseQueryTokens("3r211"), nil, stMatchExact, stMatchFuzzy)
+	if hi := textsWithStyle(spSub, stMatchFuzzy); len(hi) == 0 {
+		t.Errorf("subsequence highlight expected non-empty fuzzy spans for 3r211 in 3RV2011-1AA10")
 	}
 
 	// 2. Match badges and tooltips for direct, synonym, typo, and hidden-field hits.
@@ -524,12 +538,12 @@ func TestFuzzySearchMatchHighlightsAndBadges(t *testing.T) {
 		t.Errorf("hidden Remark badge = %q, want 备注", mi.badgeLabel)
 	}
 
-	// 3. Render in MyGo UI Tester to verify search strip, badges, and detail panel render cleanly.
+	// 3. Render in MyGo UI Tester to verify search strip, legend, badges, and detail panel.
 	a.query = "simens 接触器"
 	a.refreshResults(0)
 	tt := ui.NewTester(a.view, 1360, 860)
-	if !tt.HasText("按相关度排序") {
-		t.Errorf("expected search status strip text in UI")
+	if !tt.HasText("按相关度排序") || !tt.HasText("全字") || !tt.HasText("模糊") {
+		t.Errorf("expected search status strip & legend in UI")
 	}
 	if !tt.HasText("容错") {
 		t.Errorf("expected fuzzy match pill '容错' in UI")
@@ -547,5 +561,177 @@ func TestFuzzySearchMatchHighlightsAndBadges(t *testing.T) {
 	tt.Frame()
 	if tt.HasText("按相关度排序") {
 		t.Errorf("search status strip should hide after clearing query")
+	}
+}
+
+func TestLeadingNineBHSDemotion(t *testing.T) {
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
+	a.loading = false
+	a.parts = []*Part{
+		{ID: 1, BHSNo: "900123456", DescriptionCN: "9开头物料A", Status: "active"},
+		{ID: 2, BHSNo: "166325830", DescriptionCN: "最新正常物料", Status: "active"},
+		{ID: 3, BHSNo: "990001", DescriptionCN: "9开头物料B", Status: "active"},
+		{ID: 4, BHSNo: "100917800", DescriptionCN: "正常物料", Status: "active"},
+		{ID: 5, BHSNo: "171636", DescriptionCN: "旧正常物料", Status: "active"},
+		{ID: 6, BHSNo: "", DescriptionCN: "空编号", Status: "active"},
+	}
+	for _, p := range a.parts {
+		p.prepare()
+	}
+
+	// Default sort (BHS descending): regular numbers desc first, then leading-9 desc, then empty.
+	a.refreshResults(0)
+	wantDesc := []string{"166325830", "100917800", "171636", "900123456", "990001", ""}
+	for i, want := range wantDesc {
+		if a.results[i].BHSNo != want {
+			t.Errorf("desc[%d] = %q, want %q", i, a.results[i].BHSNo, want)
+		}
+	}
+
+	// Ascending sort also keeps leading-9 behind regular numbers.
+	a.setSortDesc(false)
+	wantAsc := []string{"171636", "100917800", "166325830", "990001", "900123456", ""}
+	for i, want := range wantAsc {
+		if a.results[i].BHSNo != want {
+			t.Errorf("asc[%d] = %q, want %q", i, a.results[i].BHSNo, want)
+		}
+	}
+}
+
+func TestExcludedWorkbooksConcretePathHidesSidebarAndPrunes(t *testing.T) {
+	exeDir := t.TempDir()
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = exeDir
+	a.loading = false
+
+	copyFile := "Master E-list_PLC 的副本.xlsx"
+	keepFile := "Master E-list_PLC.xlsx"
+	quotedFullPath := `"W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.2_Master list-总表\Master E-list_PLC 的副本.xlsx"`
+
+	if !isSourceFileExcluded(exeDir, copyFile, nil, []string{quotedFullPath}) {
+		t.Fatalf("isSourceFileExcluded failed for quoted concrete path %s", quotedFullPath)
+	}
+	if isSourceFileExcluded(exeDir, keepFile, nil, []string{quotedFullPath}) {
+		t.Fatalf("isSourceFileExcluded must not exclude non-matching %s", keepFile)
+	}
+
+	parts := []*Part{
+		{ID: 1, BHSNo: "1001", DescriptionCN: "PLC模块", SourceFile: keepFile, SourceSheet: "S1", Status: "active"},
+		{ID: 2, BHSNo: "1002", DescriptionCN: "PLC副本模块", SourceFile: copyFile, SourceSheet: "S1", Status: "active"},
+	}
+	books := []WorkbookInfo{
+		{SourceFile: keepFile, Category: "PLC", Count: 1, Sheets: []SheetInfo{{Name: "S1", Count: 1}}},
+		{SourceFile: copyFile, Category: "PLC 的副本", Count: 1, Sheets: []SheetInfo{{Name: "S1", Count: 1}}},
+	}
+	a.applyLoaded(parts, books, Summary{Total: 2, Active: 2, Files: 2, Sheets: 2}, 0, "", "")
+	if len(a.books) != 2 || len(a.results) != 2 {
+		t.Fatalf("before exclusion: books=%d results=%d, want 2/2", len(a.books), len(a.results))
+	}
+
+	// Saving concrete excluded path immediately removes it from left sidebar and results.
+	if errMsg := a.savePathsSettings("", "", quotedFullPath, ""); errMsg != "" {
+		t.Fatalf("savePathsSettings error: %s", errMsg)
+	}
+	if len(a.books) != 1 || a.books[0].SourceFile != keepFile {
+		t.Fatalf("after exclusion: books=%+v, want only %s", a.books, keepFile)
+	}
+	if len(a.results) != 1 || a.results[0].SourceFile != keepFile {
+		t.Fatalf("after exclusion: results=%+v, want only %s", a.results, keepFile)
+	}
+	if a.summary.Files != 1 || a.summary.Total != 1 {
+		t.Errorf("after exclusion: summary=%+v, want Files=1 Total=1", a.summary)
+	}
+}
+
+func TestOpenExcelPrefersSourceOverLocalCopy(t *testing.T) {
+	exeDir := t.TempDir()
+	srcDir := t.TempDir()
+	fileName := "Master E-list_PLC.xlsx"
+	srcPath := filepath.Join(srcDir, fileName)
+	if err := os.WriteFile(srcPath, []byte("source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localPath := localWorkbookPath(exeDir, fileName)
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte("local-copy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = exeDir
+	a.cfg.MasterlistPaths = []string{srcDir}
+
+	got, isSource, err := a.resolveWorkbookForOpen(fileName)
+	if err != nil {
+		t.Fatalf("resolveWorkbookForOpen error: %v", err)
+	}
+	if !isSource || !strings.EqualFold(filepath.Clean(got), filepath.Clean(srcPath)) {
+		t.Fatalf("got (%q, isSource=%v), want source file %q", got, isSource, srcPath)
+	}
+
+	// When source is unavailable, gracefully falls back to local copy.
+	a.cfg.MasterlistPaths = []string{filepath.Join(exeDir, "nonexistent")}
+	got, isSource, err = a.resolveWorkbookForOpen(fileName)
+	if err != nil || isSource || !strings.EqualFold(filepath.Clean(got), filepath.Clean(localPath)) {
+		t.Fatalf("offline fallback got (%q, isSource=%v, err=%v), want local copy %q", got, isSource, err, localPath)
+	}
+}
+
+func TestSmartColumnWidthsDensityAndContentAware(t *testing.T) {
+	// Tight laptop viewport (1360 - 228 sidebar - 336 detail = 796px) must fit without horizontal clipping.
+	sample := []*Part{
+		{BHSNo: "166325830", DescriptionCN: "微型断路器 3P 16A C型带辅助触点", Spec: "3RV2011-1AA10", Manufacturer: "Siemens", SourceSheet: "Circuit Breaker"},
+		{BHSNo: "100917800", DescriptionCN: "交流接触器 24VDC 3极", Spec: "3RT2015-1BB41", Manufacturer: "Schneider", SourceSheet: "Contactor"},
+	}
+	tight := computeColumnWidths(760, sample)
+	totalTight := float32(72)
+	for _, w := range tight {
+		totalTight += w
+	}
+	if totalTight > 761 {
+		t.Errorf("tight 760px viewport overflowed: total row width = %.1f (%v)", totalTight, tight)
+	}
+
+	// Content-aware allocation: long Name + short Spec gives Name significantly more space than Spec.
+	longNameParts := []*Part{
+		{BHSNo: "166325830", DescriptionCN: "工业级高性能可编程逻辑控制器主模块带以太网接口", Spec: "24V", Manufacturer: "WAGO", SourceSheet: "PLC"},
+	}
+	wLongName := computeColumnWidths(1050, longNameParts)
+	if wLongName[1] <= wLongName[2]+80 {
+		t.Errorf("expected Name col much wider than short Spec col: name=%.1f spec=%.1f", wLongName[1], wLongName[2])
+	}
+}
+
+func TestSearchChangeAutoScrollsToTop(t *testing.T) {
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
+	a.loading = false
+	a.parts = make([]*Part, 0, 80)
+	for i := 1; i <= 80; i++ {
+		p := &Part{
+			ID:            int64(i),
+			BHSNo:         strings.ReplaceAll("100000"+string(rune('0'+i%10)), " ", ""),
+			DescriptionCN: "断路器模块",
+			Manufacturer:  "Siemens",
+			Status:        "active",
+		}
+		p.prepare()
+		a.parts = append(a.parts, p)
+	}
+	a.refreshResults(0)
+	tt := ui.NewTester(a.view, 1360, 860)
+	if a.resultListEl != nil {
+		a.resultListEl.ScrollTo(60, 0)
+		tt.Frame()
+	}
+
+	a.query = "Siemens"
+	a.refreshResults(0)
+	tt.Frame()
+	if a.resultSel != 0 {
+		t.Errorf("after search change expected resultSel=0, got %d", a.resultSel)
 	}
 }

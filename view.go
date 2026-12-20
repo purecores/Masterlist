@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -34,6 +35,8 @@ var (
 	stMatchExact = s.Of(s.Background(cMatchBg), s.TextColor(cMatchText), s.FontWeight(600), s.Padding(0, 1.5), s.Radius(2.5))
 	stMatchFuzzy = s.Of(s.Background(cMatchFuzzyBg), s.TextColor(cMatchFuzzyTx), s.FontWeight(600), s.DottedUnderline(true), s.DecorationColor(cMatchFuzzyTx), s.Padding(0, 1.5), s.Radius(2.5))
 	stMatchPill  = s.Of(s.Height(17), s.Padding(0, 5), s.Radius(8.5), s.Background(cMatchFuzzyBg), s.Align(s.Center), s.NoShrink(true))
+	stRiskPill   = s.Of(s.Height(17), s.Padding(0, 5), s.Radius(8.5), s.Background(cDangerBg), stBorder(1, cDangerBorder), s.Align(s.Center), s.NoShrink(true))
+	stCommonPill = s.Of(s.Height(17), s.Padding(0, 5), s.Radius(8.5), s.Background(cSuccessBg), s.Align(s.Center), s.NoShrink(true))
 )
 
 var resultColumns = []struct {
@@ -111,7 +114,7 @@ func (a *app) view() {
 	ui.Watch(func() [7]float32 {
 		_ = a.searchVerSig.Get()
 		avail := c.Size().Get().Width - 228
-		if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() > 0) {
+		if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() != 0) {
 			avail -= 336
 		}
 		return computeColumnWidths(avail, a.resultsSig.Get())
@@ -168,7 +171,7 @@ func (a *app) mainShell() {
 			a.scopeStrip()
 			hrow(func() {
 				a.catalogBody()
-				ui.Show(func() bool { return a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() > 0) }, a.detailPanel)
+				ui.Show(func() bool { return a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() != 0) }, a.detailPanel)
 			}, s.Grow(1), s.MinHeight(0), s.Align(s.Stretch))
 			a.statusBar()
 		}, s.Grow(1), s.MinWidth(0), s.Background(cMainBg))
@@ -197,6 +200,9 @@ func (a *app) sidebar() {
 		}, s.Gap(10))
 		ui.Box().Style(s.Height(8))
 		a.navItem("00", "全部器件", func() int { return a.summarySig.Get().Total }, func() bool { return a.workbookSelSig.Get() == -1 }, func() { a.selectWorkbook(-1) })
+		ui.Show(func() bool { return a.extCountSig.Get() > 0 }, func() {
+			a.navItem("EX", "EPLAN / SAP 扩展库", func() int { return a.extCountSig.Get() }, func() bool { return a.workbookSelSig.Get() == extWorkbookSel }, func() { a.selectWorkbook(extWorkbookSel) })
+		})
 		hrow(func() {
 			ui.Text("原表目录").Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextMuted))
 			ui.Spacer()
@@ -263,6 +269,9 @@ func (a *app) pageHeader() {
 					return sh
 				}
 				if b := a.selectedBook(); b != nil {
+					if b.SourceFile == virtualEplanSAPFile {
+						return b.Category
+					}
 					return originalTableName(b.SourceFile)
 				}
 				return "全部器件"
@@ -272,6 +281,9 @@ func (a *app) pageHeader() {
 				cnt := formatInt(len(a.resultsSig.Get())) + " 件"
 				if b := a.selectedBook(); b != nil {
 					trail := originalTableName(b.SourceFile)
+					if b.SourceFile == virtualEplanSAPFile {
+						trail = b.Category
+					}
 					if sh := a.selectedSheet(); sh != "" {
 						trail += " / " + sh
 					}
@@ -307,7 +319,7 @@ func (a *app) pageHeader() {
 			a.detailPinnedSig.Set(on)
 			_ = saveConfig(a.exeDir, a.cfg)
 		}).Style(stIconBtn, s.Background(func() s.Color {
-			if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() > 0) {
+			if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() != 0) {
 				return cAccentBg
 			}
 			return s.Transparent
@@ -325,7 +337,7 @@ func (a *app) filterMenuBtn() {
 	activeCnt := func() int {
 		_ = a.filterVerSig.Get()
 		n := 0
-		for _, on := range []bool{a.filterStatus > 0, a.filterCategory != "", a.filterMfr != "", a.filterTypes > 0} {
+		for _, on := range []bool{a.filterStatus > 0, a.filterCategory != "", a.filterMfr != "", a.filterTypes > 0, a.filterEnrich > 0} {
 			if on {
 				n++
 			}
@@ -342,6 +354,12 @@ func (a *app) filterMenuBtn() {
 			for i, opt := range filterStatusOptions {
 				idx := i
 				sm.Item(opt).Checked(a.filterStatus == idx).OnClick(func() { a.filterStatus = idx; a.refreshResults(0) })
+			}
+		})
+		m.Submenu("SAP / EPLAN", func(sm *ui.Menu) {
+			for i, opt := range filterEnrichOptions {
+				idx := i
+				sm.Item(opt).Checked(a.filterEnrich == idx).OnClick(func() { a.filterEnrich = idx; a.refreshResults(0) })
 			}
 		})
 		m.Submenu("类别", func(sm *ui.Menu) {
@@ -424,10 +442,10 @@ func toolMenuBtn(iconName string, labelFn func() string, activeFn func() bool, b
 func (a *app) scopeStrip() {
 	ui.Show(func() bool {
 		_, _ = a.filterVerSig.Get(), a.searchVerSig.Get()
-		return a.workbookSelSig.Get() >= 0 || a.filterActive() || len(a.activeTokens) > 0
+		return a.workbookSelSig.Get() != -1 || a.filterActive() || len(a.activeTokens) > 0
 	}, func() {
 		hrow(func() {
-			ui.Show(func() bool { return a.workbookSelSig.Get() >= 0 }, func() {
+			ui.Show(func() bool { return a.workbookSelSig.Get() != -1 }, func() {
 				ui.Text("工作表").Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cTextMuted), s.NoShrink(true))
 				iconBtn("chevron-left", "上一个工作表", func() { a.stepSheet(-1) })
 				ui.Combobox(a.sheetChoiceSig, a.sheetChoicesSig).Label("工作表").OnChange(func() { a.chooseSheet(a.sheetChoiceSig.Peek()) }).Style(s.Width(250))
@@ -501,6 +519,9 @@ func (a *app) scopeStrip() {
 				if a.filterTypes > 0 {
 					chip(filterTypeOptions[a.filterTypes], func() { a.filterTypes, a.cfg.DatasheetOnly = 0, false })
 				}
+				if a.filterEnrich > 0 {
+					chip(filterEnrichOptions[a.filterEnrich], func() { a.filterEnrich = 0 })
+				}
 				accentLink("清除筛选", a.clearFilters)
 			})
 		}, s.Height(38), s.Padding(0, 20), s.Align(s.Center), s.Gap(8), s.BorderWidth(0, 0, 1, 0), s.BorderColor(cBorderSubtle), s.Background(cAppBg))
@@ -535,7 +556,14 @@ func (a *app) colWidth(idx int) func() s.Length {
 func (a *app) catalogBody() {
 	vcol(func() {
 		ui.Show(func() bool { return len(a.resultsSig.Get()) == 0 }, func() {
-			emptyState("search", "没有找到匹配的器件", "换个关键词试试，或从左侧选择其他原表分类。")
+			vcol(func() {
+				emptyState("search", "没有找到匹配的器件", "换个关键词试试，或从左侧选择其他原表分类。")
+				ui.Show(func() bool { return a.extHitCntSig.Get() > 0 }, func() {
+					ui.PrimaryButton(func() string {
+						return fmt.Sprintf("在 EPLAN / SAP 扩展库中查看 (%s 件)", formatInt(a.extHitCntSig.Get()))
+					}).OnClick(func() { a.selectWorkbook(extWorkbookSel) }).Style(s.Height(30), s.Padding(0, 14), s.Margin(-24, 0, 24, 0))
+				})
+			}, s.Grow(1), stCenter)
 		}, func() {
 			head := a.tableHeader()
 			a.resultListEl = ui.List(a.resultsSig, func(p *Part) int64 { return p.ID }, a.resultRow).
@@ -546,7 +574,7 @@ func (a *app) catalogBody() {
 				RowLabel(func(p *Part) string { return p.BHSNo + " " + p.Name() }).
 				OnActivate(func(_ *Part) { a.openEdit() }).ScrollWith(head).Label("器件列表").Style(s.Grow(1))
 			ui.Effect(func() {
-				if a.selectedIDSig.Get() > 0 {
+				if a.selectedIDSig.Get() != 0 {
 					a.detailScroll.ScrollTo(0, 0)
 				}
 			})
@@ -621,6 +649,15 @@ func (a *app) resultRow(p *Part, row ui.ListRow) {
 		ui.Spans(a.matchFieldSpans(p.ID, p.BHSNo, "未编号")).Style(s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(600), s.TextColor(bhsCol), s.Width(a.colWidth(0)), s.NoShrink(true), s.SingleLine(true)).TooltipTruncated()
 		hrow(func() {
 			ui.Spans(a.matchSpans(p.ID, p.Name())).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(nameCol), s.Shrink(1), s.SingleLine(true)).TooltipTruncated()
+			if warn := sapRiskWarning(p); warn != "" {
+				tip := "SAP 状态 " + sapStatusLabel(p.Enrich.SAPStatus) + "（原表仍标有效）"
+				if p.Enrich.SAPFollowUp != "" {
+					tip += " · 替代料：" + p.Enrich.SAPFollowUp
+				}
+				ui.Row().Tooltip(tip).Style(stRiskPill).Children(func() {
+					ui.Text(warn).Style(s.FontSize(9.5), s.FontWeight(700), s.TextColor(cDangerText), s.SingleLine(true))
+				})
+			}
 			ui.Show(func() bool {
 				_ = a.searchVerSig.Get()
 				return a.matchInfo != nil && a.matchInfo[p.ID].badgeLabel != ""
@@ -702,6 +739,8 @@ func (a *app) detailPanel() {
 			ui.Divider().Style(s.Background(cBorderSubtle))
 			ui.ScrollView().TrackScroll(a.detailScroll).Selectable().Style(s.Grow(1), s.Padding(14, 18, 24, 18), s.Gap(14)).Children(func() {
 				a.datasheetCard(p)
+				a.sapCard(p)
+				a.eplanCard(p)
 				a.sourceCard(p)
 				a.detailSection(p.ID, "规格", [][2]string{{"型号", p.Spec}, {"品牌", p.Manufacturer}, {"订货号", p.OrderNo}, {"单位", p.Unit}, {"属性", p.Dispo}})
 				a.detailSection(p.ID, "分类与机型", [][2]string{{"类别", categoryName(p.Category)}, {"子类别", p.Subcategory}, {"机型 / 功能", p.Machine}, {"认证", p.Cert}, {"WHR 进口", p.ImportFlag}})
@@ -711,7 +750,11 @@ func (a *app) detailPanel() {
 				if p.Remark != "" {
 					a.detailSection(p.ID, "备注", [][2]string{{"说明", p.Remark}})
 				}
-				ui.Textf("记录 #%d · 更新于 %s", p.ID, valueOr(formatImportedAt(p.UpdatedAt), "—")).Style(stMeta, s.Wrap(true))
+				if p.Origin == "eplan_sap" {
+					ui.Text("来源：EPLAN / SAP 增强扩展库（未收录至 Masterlist 总表）").Style(stMeta, s.Wrap(true))
+				} else {
+					ui.Textf("记录 #%d · 更新于 %s", p.ID, valueOr(formatImportedAt(p.UpdatedAt), "—")).Style(stMeta, s.Wrap(true))
+				}
 			})
 		})
 	}, s.Width(336), s.NoShrink(true), stFillH, s.Background(cSidebarBg), s.BorderWidth(0, 0, 0, 1), s.BorderColor(cBorder))
@@ -721,6 +764,16 @@ func (a *app) detailHeader(p *Part) {
 	vcol(func() {
 		hrow(func() {
 			statusDot(p.Status)
+			if p.Enrich != nil && strings.EqualFold(p.Enrich.EplanGroup, "common") {
+				ui.Row().Style(stCommonPill).Children(func() {
+					ui.Text("EPLAN 常用").Style(s.FontSize(9.5), s.FontWeight(600), s.TextColor(cSuccessText), s.SingleLine(true))
+				})
+			}
+			if p.Origin == "eplan_sap" {
+				ui.Row().Style(stMatchPill).Children(func() {
+					ui.Text("扩展库").Style(s.FontSize(9.5), s.FontWeight(600), s.TextColor(cMatchFuzzyTx), s.SingleLine(true))
+				})
+			}
 			ui.Spacer()
 			iconBtn("copy", "复制零件号", func() {
 				if p.BHSNo != "" {
@@ -728,7 +781,7 @@ func (a *app) detailHeader(p *Part) {
 				}
 			})
 			iconBtn("x", "收起详情", func() { a.inspectorOpen = false; a.inspectorSig.Set(false) })
-		}, s.Align(s.Center))
+		}, s.Align(s.Center), s.Gap(6))
 		ui.Column().Selectable().Style(s.Gap(2)).Children(func() {
 			a.copyOnDbl(ui.Spans(a.matchFieldSpans(p.ID, p.BHSNo, "未编号")).Selectable().Style(s.FontSize(19), s.FontWeight(600), s.Font("monospace"), s.LetterSpacing(-0.3), s.TextColor(cText), s.SingleLine(true)), p.BHSNo)
 			a.copyOnDbl(ui.Spans(a.matchSpans(p.ID, p.Name())).Selectable().Style(s.FontSize(13), s.FontWeight(500), s.TextColor(cText), s.Wrap(true)), p.Name())
@@ -739,6 +792,29 @@ func (a *app) detailHeader(p *Part) {
 				ui.Spans(a.matchSpans(p.ID, line)).Selectable().Style(s.FontSize(11), s.TextColor(cTextMuted), s.SingleLine(true))
 			}
 		})
+		if sapRiskWarning(p) != "" {
+			vcol(func() {
+				hrow(func() {
+					ui.Box().Style(stSize(6, 6), s.Radius(3), s.Background(cDanger), s.NoShrink(true))
+					ui.Text("SAP 状态 "+sapStatusLabel(p.Enrich.SAPStatus)+"（原表仍标有效）").Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cDangerText), s.Wrap(true), s.Grow(1))
+				}, s.Align(s.Center), s.Gap(6))
+				if fu := strings.TrimSpace(p.Enrich.SAPFollowUp); fu != "" {
+					hrow(func() {
+						ui.Text("后续替代料:").Style(s.FontSize(10.5), s.TextColor(cDangerText), s.NoShrink(true))
+						if looksLikePartNumber(fu) {
+							accentLink("跳转 "+fu, func() {
+								if !a.jumpToPart(fu) {
+									a.copyText(fu)
+									a.toast("库中未找到 " + fu + "，已复制")
+								}
+							})
+						} else {
+							ui.Text(fu).Selectable().Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(cDangerText), s.Wrap(true))
+						}
+					}, s.Align(s.Center), s.Gap(6))
+				}
+			}, s.Padding(6, 9), s.Gap(4), s.Radius(6), s.Background(cDangerBg), stBorder(1, cDangerBorder))
+		}
 		if a.matchInfo != nil {
 			if mi := a.matchInfo[p.ID]; mi.badgeTip != "" {
 				hrow(func() {
@@ -748,8 +824,12 @@ func (a *app) detailHeader(p *Part) {
 			}
 		}
 		hrow(func() {
-			ui.PrimaryButton("修改器件").OnClick(a.openEdit).Style(s.Height(28), s.Padding(0, 12))
-			if p.SourceFile != "" {
+			editLbl := "修改器件"
+			if p.Origin == "eplan_sap" {
+				editLbl = "收入本地器件库"
+			}
+			ui.PrimaryButton(editLbl).OnClick(a.openEdit).Style(s.Height(28), s.Padding(0, 12))
+			if p.SourceFile != "" && p.SourceFile != virtualEplanSAPFile {
 				ui.ButtonBase().Label("在分类中定位").Tooltip("在分类中定位").OnClick(func() { a.showPartSource(p) }).Style(stQuietBtn).Children(func() {
 					if ic := icon("folder-open"); ic != nil {
 						ui.Icon(ic).Style(s.FontSize(13), s.TextColor(cTextMuted))
@@ -759,6 +839,125 @@ func (a *app) detailHeader(p *Part) {
 			}
 		}, s.Gap(8), s.Margin(2, 0, 0, 0))
 	}, s.Gap(8), s.Padding(14, 18))
+}
+
+func (a *app) sapCard(p *Part) {
+	e := p.Enrich
+	if !e.HasSAP() {
+		return
+	}
+	vcol(func() {
+		hrow(func() {
+			ui.Text("SAP 物料主数据").Style(stSecLabel)
+			if e.SAPPlant != "" {
+				ui.Text("工厂 " + e.SAPPlant).Style(stMeta)
+			}
+			ui.Spacer()
+			if e.SAPStatus != "" {
+				stCol := cSuccessText
+				if e.IsSAPBlocked() {
+					stCol = cDangerText
+				} else if e.SAPStatus != "50" {
+					stCol = cWarningText
+				}
+				ui.Text(sapStatusLabel(e.SAPStatus)).Style(s.FontSize(10), s.FontWeight(600), s.TextColor(stCol), s.SingleLine(true))
+			}
+		}, s.Align(s.Center), s.Gap(6))
+		rows := [][2]string{
+			{"SAP 净价", e.SAPPriceText()},
+			{"备件标识", sapSpareLabel(e.SAPSpare)},
+			{"采购类型", sapProcLabel(e.SAPProcType)},
+			{"SAP 规格", e.SAPDims},
+			{"SAP 描述", e.SAPDesc},
+			{"SAP 品牌", e.SAPMfr},
+		}
+		for _, f := range rows {
+			if strings.TrimSpace(f[1]) == "" {
+				continue
+			}
+			val := f[1]
+			hrow(func() {
+				ui.Text(f[0]).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(96), s.NoShrink(true))
+				a.copyOnDbl(ui.Spans(a.matchSpans(p.ID, val)).Selectable().Style(s.FontSize(11.5), s.TextColor(cText), s.Grow(1), s.Wrap(true)), val)
+			}, s.Align(s.Start), s.Gap(10), s.Padding(3, 0))
+		}
+		for _, linkRow := range [][2]string{{"后续替代料", e.SAPFollowUp}, {"SAP 旧料号", e.SAPOldNo}} {
+			val := strings.TrimSpace(linkRow[1])
+			if val == "" {
+				continue
+			}
+			hrow(func() {
+				ui.Text(linkRow[0]).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(96), s.NoShrink(true))
+				hrow(func() {
+					for _, tok := range splitPartNumbers(val) {
+						t := tok
+						if !looksLikePartNumber(t) {
+							ui.Spans(a.matchSpans(p.ID, t)).Selectable().Style(s.FontSize(11.5), s.TextColor(cText), s.Wrap(true))
+							continue
+						}
+						accentLink(t, func() {
+							if !a.jumpToPart(t) {
+								a.copyText(t)
+								a.toast("库中未找到 " + t + "，已复制")
+							}
+						})
+					}
+				}, s.Grow(1), s.Gap(6), s.Wrap(true))
+			}, s.Align(s.Center), s.Gap(10), s.Padding(3, 0))
+		}
+	}, s.Gap(4))
+}
+
+func (a *app) eplanCard(p *Part) {
+	e := p.Enrich
+	if !e.HasEplan() {
+		return
+	}
+	vcol(func() {
+		hrow(func() {
+			ui.Text("EPLAN 部件库").Style(stSecLabel)
+			ui.Spacer()
+			if e.EplanGroup != "" {
+				col := cTextFaint
+				if strings.EqualFold(e.EplanGroup, "common") {
+					col = cSuccessText
+				}
+				ui.Text(eplanGroupLabel(e.EplanGroup)).Style(s.FontSize(10), s.FontWeight(600), s.TextColor(col), s.SingleLine(true))
+			}
+		}, s.Align(s.Center), s.Gap(6))
+		rows := [][2]string{
+			{"外形尺寸", e.DimsText()},
+			{"技术参数", e.EplanTech},
+			{"EPLAN 型号", e.EplanType},
+			{"EPLAN 订货号", e.EplanOrder},
+			{"英文全称", e.FullEplanDesc()},
+			{"原理图宏", e.EplanSMacro},
+			{"2D 图形宏", e.EplanGMacro},
+			{"产品分组", e.EplanProduct},
+		}
+		for _, f := range rows {
+			if strings.TrimSpace(f[1]) == "" {
+				continue
+			}
+			val := f[1]
+			hrow(func() {
+				ui.Text(f[0]).Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(96), s.NoShrink(true))
+				a.copyOnDbl(ui.Spans(a.matchSpans(p.ID, val)).Selectable().Style(s.FontSize(11.5), s.TextColor(cText), s.Grow(1), s.Wrap(true)), val)
+			}, s.Align(s.Start), s.Gap(10), s.Padding(3, 0))
+		}
+		if e.EplanImage != "" {
+			imgPath := e.ResolveImagePath(resolveConfiguredDir(a.exeDir, a.cfg.EplanImageDir))
+			hrow(func() {
+				ui.Text("器件图片").Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Width(96), s.NoShrink(true))
+				vcol(func() {
+					ui.Text(e.EplanImage).Selectable().Style(stMeta, s.Wrap(true))
+					if imgPath != "" {
+						accentLink("打开图片", func() { _ = shellOpenPath(imgPath) })
+					}
+				}, s.Grow(1), s.Gap(2))
+			}, s.Align(s.Start), s.Gap(10), s.Padding(3, 0))
+		}
+	}, s.Gap(4))
 }
 
 func (a *app) datasheetCard(p *Part) {
@@ -808,6 +1007,13 @@ func (a *app) datasheetCard(p *Part) {
 }
 
 func (a *app) sourceCard(p *Part) {
+	if p.SourceFile == virtualEplanSAPFile {
+		vcol(func() {
+			ui.Text("来源").Style(stSecLabel)
+			ui.Text("EPLAN / SAP 增强扩展库（尚未收录到 Masterlist 人工总表）").Style(s.FontSize(11), s.TextColor(cTextMuted), s.Wrap(true))
+		}, s.Gap(4))
+		return
+	}
 	if p.SourceFile == "" {
 		vcol(func() {
 			ui.Text("来源").Style(stSecLabel)
@@ -962,16 +1168,17 @@ func (a *app) settingsDialog(panel ui.Element) {
 	panel.Style(stModalCard, s.Width(700), s.Height(s.Percent(86)))
 	tabSig := ui.NewSignal(0)
 	dsSig, mlSig, exSig := ui.NewSignal(strings.Join(a.cfg.DatasheetPaths, "\n")), ui.NewSignal(strings.Join(a.cfg.MasterlistPaths, "\n")), ui.NewSignal(strings.Join(a.cfg.ExcludedWorkbooks, "\n"))
+	epSig, sapSig, imgSig := ui.NewSignal(a.cfg.EplanExcelPath), ui.NewSignal(a.cfg.SAPExcelPath), ui.NewSignal(a.cfg.EplanImageDir)
 	errSig, readerSig := ui.NewSignal(""), ui.NewSignal(a.cfg.PDFReaderPath)
 	closeSet := func() { a.datasheetModalOpen = false; a.settingsOpenSig.Set(false) }
 
-	modalHeader(func() string { return "设置" }, "手册与原始表格的存放位置、状态栏和 PDF 打开方式。", closeSet)
+	modalHeader(func() string { return "设置" }, "手册、原表、EPLAN/SAP 增强数据源及常规设置。", closeSet)
 	ui.Divider().Style(s.Background(cBorderSubtle))
-	ui.Tabs(tabSig, "数据手册目录", "原表目录", "常规")
+	ui.Tabs(tabSig, "数据手册目录", "原表与增强库", "常规")
 	ui.ScrollView().Selectable().Style(s.Grow(1), s.Padding(0, 2, 2, 2)).Children(func() {
 		ui.TabPanels(tabSig,
 			func() { a.settingsDatasheetTab(dsSig) },
-			func() { a.settingsExcelTab(mlSig, exSig) },
+			func() { a.settingsExcelTab(mlSig, exSig, epSig, sapSig, imgSig) },
 			func() { a.settingsGeneralTab(readerSig) },
 		)
 	})
@@ -980,8 +1187,13 @@ func (a *app) settingsDialog(panel ui.Element) {
 		ui.Show(func() bool { return tabSig.Get() == 0 }, func() { btn("同步手册文件列表", a.syncFileListAsync, 30) })
 		ui.Show(func() bool { return tabSig.Get() != 2 }, func() {
 			pbtn("保存路径设置", func() {
+				enrChanged := a.saveEnrichmentSettings(epSig.Peek(), sapSig.Peek(), imgSig.Peek())
 				if msg := a.savePathsSettings(dsSig.Peek(), mlSig.Peek(), exSig.Peek(), readerSig.Peek()); msg != "" {
 					errSig.Set(msg)
+					return
+				}
+				if enrChanged && (a.cfg.EplanExcelPath != "" || a.cfg.SAPExcelPath != "") {
+					a.toast("已保存 EPLAN/SAP 路径，点击「同步原表」即可导入增强数据")
 				}
 			}, 30)
 		})
@@ -1038,11 +1250,50 @@ func (a *app) settingsDatasheetTab(dsSig *ui.Signal[string]) {
 	}, s.Gap(12))
 }
 
-func (a *app) settingsExcelTab(mlSig, exSig *ui.Signal[string]) {
+func (a *app) settingsExcelTab(mlSig, exSig, epSig, sapSig, imgSig *ui.Signal[string]) {
+	fileStatusRow := func(label string, sig *ui.Signal[string], isDir bool) {
+		ui.Dynamic(func() {
+			raw := cleanPathEntry(sig.Get())
+			if raw == "" {
+				return
+			}
+			resolved := resolveConfiguredFile(a.exeDir, raw)
+			ok := fileExists(resolved)
+			if isDir {
+				fi, err := os.Stat(resolved)
+				ok = err == nil && fi.IsDir()
+			}
+			dot, desc := cDanger, label+"：路径不存在 ("+resolved+")"
+			if ok {
+				dot, desc = cSuccess, label+"：已找到 ("+resolved+")"
+			}
+			hrow(func() {
+				ui.Box().Style(stSize(6, 6), s.Radius(3), s.Background(dot), s.NoShrink(true))
+				ui.Text(desc).Style(s.FontSize(10.5), s.TextColor(cTextMuted), s.SingleLine(true))
+			}, s.Align(s.Center), s.Gap(6))
+		})
+	}
 	vcol(func() {
-		ui.Field("原表目录（每行一条）", func() { ui.TextArea(mlSig).Style(s.Height(90)) })
-		ui.Field("排除的原表（每行一个文件名或完整路径，也可填目录排除其下全部原表）", func() { ui.TextArea(exSig).Style(s.Height(72)) })
+		ui.Field("原表目录（每行一条）", func() { ui.TextArea(mlSig).Style(s.Height(78)) })
+		ui.Field("排除的原表（每行一个文件名或完整路径，也可填目录排除其下全部原表）", func() { ui.TextArea(exSig).Style(s.Height(62)) })
 		ui.Text("排除项立即从左侧列表隐藏，不参与导入，同步时也会清理已导入的对应记录。").Style(s.FontSize(10.5), s.TextColor(cTextFaint), s.Wrap(true))
+
+		ui.Divider().Style(s.Background(cBorderSubtle))
+		ui.Text("EPLAN / SAP 增强数据源（按零件号自动关联补全价格、备件、尺寸、宏、SAP 状态与替代料）").Style(stSecLabel)
+		ui.Field("EPLAN 部件库导出表 (.xlsx 完整路径)", func() {
+			ui.TextInput(epSig).Placeholder(`例如 D:\Download\1218\1217EPALNSQLrw_Tpye_ALL_complete.xlsx`).Label("EPLAN 部件库导出表")
+		})
+		fileStatusRow("EPLAN 表", epSig, false)
+		ui.Field("SAP 物料主数据表 (.xlsx 完整路径)", func() {
+			ui.TextInput(sapSig).Placeholder(`例如 D:\Download\1218\SAP.xlsx`).Label("SAP 物料主数据表")
+		})
+		fileStatusRow("SAP 表", sapSig, false)
+		ui.Field("EPLAN 图片目录 ($(MD_IMG) 根目录，可选)", func() {
+			ui.TextInput(imgSig).Placeholder(`可选，用于打开 EPLAN 器件实物图片`).Label("EPLAN 图片目录")
+		})
+		fileStatusRow("图片目录", imgSig, true)
+
+		ui.Divider().Style(s.Background(cBorderSubtle))
 		ui.Text("当前原表路径检测与 Excel 文件数:").Style(s.FontSize(10.5), s.FontWeight(700), s.TextColor(cTextFaint))
 		ui.Dynamic(func() {
 			statuses := checkExcelDirStatuses(a.exeDir, strings.Split(mlSig.Get(), "\n"))
@@ -1256,6 +1507,13 @@ func (a *app) syncDialog(panel ui.Element) {
 						}, s.Padding(9, 12), s.Gap(3), s.Radius(7), s.Background(cSurface))
 					}
 				})
+				if res.EnrichEplanRows > 0 || res.EnrichSAPRows > 0 {
+					hrow(func() {
+						ui.Textf("EPLAN/SAP 增强库已更新：EPLAN %s 条 · SAP %s 条 · 合并覆盖 %s 件",
+							formatInt(res.EnrichEplanRows), formatInt(res.EnrichSAPRows), formatInt(res.EnrichMerged)).
+							Style(s.FontSize(11), s.FontWeight(500), s.TextColor(cAccent), s.Wrap(true))
+					}, s.Padding(7, 10), s.Radius(6), s.Background(cAccentBg))
+				}
 				if len(res.Errors) > 0 {
 					vcol(func() {
 						ui.Text("部分文件读取提示:").Style(s.FontSize(11), s.FontWeight(700), s.TextColor(cWarningText))

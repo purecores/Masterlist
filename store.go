@@ -52,6 +52,7 @@ type Part struct {
 	CreatedAt     string
 	UpdatedAt     string
 	Duplicate     int
+	Enrich        *PartEnrichment
 
 	bhsLower, nameLower, descCNLower, descENLower, mfrLower, specLower, orderLower string
 	catLower, catNameLower, searchBlob                                             string
@@ -114,6 +115,11 @@ func (p *Part) prepare() {
 	} else {
 		p.searchBlob = partSearchText(p)
 	}
+	if e := p.Enrich; e != nil {
+		if extra := enrichmentSearchText(e); extra != "" {
+			p.searchBlob += " " + extra
+		}
+	}
 	p.bhsNorm = normalizeAlnum(p.bhsLower)
 	p.orderNorm = normalizeAlnum(p.orderLower)
 	p.specNorm = normalizeAlnum(p.specLower)
@@ -171,7 +177,17 @@ type Summary struct {
 	Files, Sheets                                                                        int
 }
 
-type Store struct{ db *sqlite.DB }
+type Store struct {
+	db         *sqlite.DB
+	lastEnrich map[string]*PartEnrichment
+}
+
+func (s *Store) Enrichments() map[string]*PartEnrichment {
+	if s == nil {
+		return nil
+	}
+	return s.lastEnrich
+}
 
 func OpenStore(ctx context.Context, path string) (*Store, error) {
 	db, err := sqlite.Open(ctx, path, sqlite.OpenOptions{})
@@ -184,6 +200,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	} {
 		_, _ = db.Execute(ctx, pragma)
 	}
+	_ = ensureEnrichmentTable(ctx, db)
 	return &Store{db: db}, nil
 }
 
@@ -204,6 +221,9 @@ func (s *Store) LoadAll(ctx context.Context) ([]*Part, []WorkbookInfo, Summary, 
 	type sk struct{ file, sheet string }
 	sheetCounts := make(map[sk]int, 64)
 
+	enrichMap, _ := s.LoadEnrichments(ctx)
+	s.lastEnrich = enrichMap
+
 	for _, v := range rows.Values {
 		p := &Part{
 			ID: asInt(v, 0), BHSNo: asStr(v, 1), DescriptionCN: asStr(v, 2), DescriptionEN: asStr(v, 3),
@@ -218,7 +238,11 @@ func (s *Store) LoadAll(ctx context.Context) ([]*Part, []WorkbookInfo, Summary, 
 			SourceRow: asInt(v, 36), CreatedAt: asStr(v, 37), UpdatedAt: asStr(v, 38),
 		}
 		p.Discontinued = strings.Contains(p.ExtraJSON, `"discontinued":true`)
-		p.prepare()
+		if e := enrichMap[p.BHSNo]; e != nil {
+			applyEnrichment(p, e)
+		} else {
+			p.prepare()
+		}
 		parts = append(parts, p)
 		if p.BHSNo != "" {
 			byBHS[p.BHSNo]++
@@ -369,5 +393,16 @@ func partSearchText(p *Part) string {
 		p.BHSNo, p.DescriptionCN, p.DescriptionEN, p.Spec, p.Manufacturer, p.OrderNo,
 		p.Category, p.Subcategory, p.Unit, p.Dispo, p.Cert, p.Machine, p.Remark,
 		p.AlternateNo, p.RelatedPart, p.CNPartNo, p.DonganPartNo, p.SPartNo,
+	}, " "))
+}
+
+func enrichmentSearchText(e *PartEnrichment) string {
+	if e == nil {
+		return ""
+	}
+	return strings.ToLower(strings.Join([]string{
+		e.EplanGroup, e.EplanMfr, e.EplanType, e.EplanOrder,
+		e.EplanDesc1, e.EplanDesc2, e.EplanDesc3, e.EplanTech,
+		e.SAPDesc, e.SAPOldNo, e.SAPFollowUp, e.SAPStatus, e.SAPDims, e.SAPMfr,
 	}, " "))
 }

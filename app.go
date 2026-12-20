@@ -48,12 +48,15 @@ type app struct {
 	cfg                                                                    Config
 	tray                                                                   *mygo.Tray
 	summary, allSummary                                                    Summary
-	parts, allParts, results, resultsBuf, partRef                          []*Part
+	parts, allParts, extParts, results, resultsBuf, partRef                []*Part
 	books, allBooks                                                        []WorkbookInfo
-	partGrams                                                              map[string][]int32
+	extBook                                                                WorkbookInfo
+	enrichMap                                                              map[string]*PartEnrichment
+	partGrams, extGrams                                                    map[string][]int32
 	activeTokens                                                           []queryToken
 	matchInfo                                                              map[int64]partMatchInfo
 	workbookSel, sheetSel, resultSel, filterStatus, filterTypes            int
+	filterEnrich                                                           int
 	loading, trayReady, quitting, sortDesc, inspectorOpen                  bool
 	formOpen, editing, datasheetModalOpen, syncModalOpen                   bool
 	lightTheme, systemDark, appReady, fileListOnlyPart                     bool
@@ -69,7 +72,7 @@ type app struct {
 	trayStatusSig, syncErrSig, fileListStatusSig             *ui.Signal[string]
 	workbookSelSig, sheetSelSig, filterVerSig, themeModeSig  *ui.Signal[int]
 	pdfVerSig, fileListCountSig, fileListDirCntSig           *ui.Signal[int]
-	searchVerSig                                             *ui.Signal[int]
+	searchVerSig, extCountSig, extHitCntSig                  *ui.Signal[int]
 	selectedIDSig                                            *ui.Signal[int64]
 	fontScaleSig                                             *ui.Signal[float64]
 	summarySig                                               *ui.Signal[Summary]
@@ -86,11 +89,21 @@ type app struct {
 	uiCtx        *ui.Context
 }
 
+const extWorkbookSel = -2
+
 var (
 	filterStatusOptions = []string{"全部状态", "有效", "停用", "历史"}
 	filterTypeOptions   = []string{"全部器件", "有数据手册", "无数据手册"}
-	statusLabels        = map[string]string{"active": "有效", "inactive": "停用", "obsolete": "历史"}
-	categoryNames       = map[string]string{
+	filterEnrichOptions = []string{
+		"全部 (不限)",
+		"SAP 风险预警 (原表有效但 SAP 停用/淘汰)",
+		"SAP 有后续替代料",
+		"EPLAN 常用件 (Common)",
+		"EPLAN 有原理图/布局宏",
+		"EPLAN 有外形尺寸",
+	}
+	statusLabels  = map[string]string{"active": "有效", "inactive": "停用", "obsolete": "历史"}
+	categoryNames = map[string]string{
 		"Accessories": "附件", "Air Conditioner": "空调", "Aluminum Plate": "铝板", "Battery": "电池",
 		"Bus bar": "母线", "Cable & Wire": "电缆与导线", "Circuit Breaker": "断路器", "Controller": "控制器",
 		"Copacitor": "电容", "DC Power Supply Unit": "直流电源", "Diode": "二极管", "Display & Light": "显示与照明",
@@ -199,6 +212,7 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 		fileListOpenSig: ui.NewSignal(false), fileListStatusSig: ui.NewSignal(""), fileListSyncingSig: ui.NewSignal(false),
 		fileListRowsSig: ui.NewSignalFunc[[]fileRow](nil, nil), fileListCountSig: ui.NewSignal(0),
 		fileListDirCntSig: ui.NewSignal(0), searchVerSig: ui.NewSignal(0),
+		extCountSig: ui.NewSignal(0), extHitCntSig: ui.NewSignal(0),
 		colWidthsSig: ui.NewSignal([7]float32{88, 220, 175, 96, 102, 36, 52}),
 		detailScroll: ui.NewScrollState(),
 	}
@@ -257,6 +271,11 @@ func (a *app) loadData(win *mygo.Window) {
 
 func (a *app) applyLoaded(parts []*Part, books []WorkbookInfo, summary Summary, keepID int64, selFile, selSheet string) {
 	a.allParts, a.allBooks, a.allSummary = parts, books, summary
+	if a.store != nil {
+		if em := a.store.Enrichments(); em != nil {
+			a.enrichMap = em
+		}
+	}
 	a.applyExcludedFilter(keepID, selFile, selSheet)
 }
 
@@ -310,9 +329,22 @@ func (a *app) applyExcludedFilter(keepID int64, selFile, selSheet string) {
 		parts, books, summary = fParts, fBooks, sm
 	}
 	a.parts, a.books, a.summary = parts, books, summary
+	a.extParts, a.extBook = buildExtendedParts(parts, a.enrichMap)
+	a.extCountSig.Set(len(a.extParts))
 	a.summarySig.Set(summary)
 	a.booksSig.Set(books)
-	if selFile != "" || a.workbookSel >= len(books) {
+	if selFile == virtualEplanSAPFile && a.extBook.Count > 0 {
+		a.workbookSel, a.sheetSel = extWorkbookSel, -1
+		for j, sh := range a.extBook.Sheets {
+			if sh.Name == selSheet {
+				a.sheetSel = j
+				break
+			}
+		}
+		a.workbookSelSig.Set(a.workbookSel)
+		a.sheetSelSig.Set(a.sheetSel)
+		a.syncSheetChoices()
+	} else if selFile != "" || a.workbookSel >= len(books) || (a.workbookSel == extWorkbookSel && a.extBook.Count == 0) {
 		a.workbookSel, a.sheetSel = -1, -1
 		if selFile != "" {
 			for i := range books {
@@ -357,9 +389,22 @@ func (a *app) rebuildPartIndex() {
 		blobs[i] = p.searchBlob
 	}
 	a.partGrams, a.partRef = buildTrigramIndexLimit(blobs, 256), a.parts
+	if len(a.extParts) > 0 {
+		extBlobs := make([]string, len(a.extParts))
+		for i, p := range a.extParts {
+			p.prepare()
+			extBlobs[i] = p.searchBlob
+		}
+		a.extGrams = buildTrigramIndexLimit(extBlobs, 256)
+	} else {
+		a.extGrams = nil
+	}
 }
 
 func (a *app) selectedBook() *WorkbookInfo {
+	if a.workbookSel == extWorkbookSel && a.extBook.Count > 0 {
+		return &a.extBook
+	}
 	if a.workbookSel >= 0 && a.workbookSel < len(a.books) {
 		return &a.books[a.workbookSel]
 	}
@@ -374,7 +419,7 @@ func (a *app) selectedSheet() string {
 }
 
 func (a *app) selectedPart() *Part {
-	if id := a.selectedIDSig.Peek(); id > 0 {
+	if id := a.selectedIDSig.Peek(); id != 0 {
 		for i, p := range a.results {
 			if p.ID == id {
 				a.resultSel = i
@@ -389,7 +434,7 @@ func (a *app) selectedPart() *Part {
 }
 
 func (a *app) filterActive() bool {
-	return a.filterStatus > 0 || a.filterCategory != "" || a.filterMfr != "" || a.filterTypes > 0
+	return a.filterStatus > 0 || a.filterCategory != "" || a.filterMfr != "" || a.filterTypes > 0 || a.filterEnrich > 0
 }
 
 func expandQueryToken(token string) []string {
@@ -605,6 +650,9 @@ func scorePartDetail(p *Part, tokens []queryToken) partMatchInfo {
 	if p.Status == "active" {
 		total += 20
 	}
+	if p.Enrich != nil && strings.EqualFold(p.Enrich.EplanGroup, "common") {
+		total += 15
+	}
 	info.score = total
 	if info.kind == matchNone {
 		info.kind = matchDirect
@@ -668,6 +716,23 @@ func detectHiddenHit(p *Part, raw, norm string) (string, string) {
 	}
 	if p.SourceFile != "" && check(p.SourceFile, strings.ToLower(p.SourceFile), "") {
 		return "原表", originalTableName(p.SourceFile)
+	}
+	if e := p.Enrich; e != nil {
+		if e.SAPFollowUp != "" && check(e.SAPFollowUp, strings.ToLower(e.SAPFollowUp), normalizeAlnum(e.SAPFollowUp)) {
+			return "替代料", e.SAPFollowUp
+		}
+		if e.SAPOldNo != "" && check(e.SAPOldNo, strings.ToLower(e.SAPOldNo), normalizeAlnum(e.SAPOldNo)) {
+			return "旧料号", e.SAPOldNo
+		}
+		if e.EplanTech != "" && check(e.EplanTech, strings.ToLower(e.EplanTech), normalizeAlnum(e.EplanTech)) {
+			return "EPLAN参数", e.EplanTech
+		}
+		if e.SAPDesc != "" && check(e.SAPDesc, strings.ToLower(e.SAPDesc), "") {
+			return "SAP描述", e.SAPDesc
+		}
+		if e.SAPDims != "" && check(e.SAPDims, strings.ToLower(e.SAPDims), normalizeAlnum(e.SAPDims)) {
+			return "SAP规格", e.SAPDims
+		}
 	}
 	return "", ""
 }
@@ -899,13 +964,21 @@ func (a *app) refreshResults(keepID int64) {
 		a.rebuildPartIndex()
 	}
 
+	inExt := a.workbookSel == extWorkbookSel
+	pool := a.parts
+	grams := a.partGrams
+	if inExt {
+		pool = a.extParts
+		grams = a.extGrams
+	}
+
 	hadQuery := len(a.activeTokens) > 0
 	qTokens := parseQueryTokens(a.query)
 	selCat, selFile, sheet := "", "", a.selectedSheet()
 	if b := a.selectedBook(); b != nil {
 		selCat, selFile = b.Category, b.SourceFile
 	}
-	catF, mfrF, stF := strings.ToLower(a.filterCategory), strings.ToLower(strings.TrimSpace(a.filterMfr)), a.filterStatus
+	catF, mfrF, stF, enF := strings.ToLower(a.filterCategory), strings.ToLower(strings.TrimSpace(a.filterMfr)), a.filterStatus, a.filterEnrich
 
 	baseMatch := func(p *Part) bool {
 		if isPureLetterBHS(p.BHSNo) {
@@ -914,7 +987,7 @@ func (a *app) refreshResults(keepID int64) {
 		if !p.prepared {
 			p.prepare()
 		}
-		if (selCat != "" && p.Category != selCat && p.SourceFile != selFile) ||
+		if (!inExt && selCat != "" && p.Category != selCat && p.SourceFile != selFile) ||
 			(sheet != "" && p.SourceSheet != sheet && p.Subcategory != sheet) ||
 			(stF == 1 && p.Status != "active") || (stF == 2 && p.Status != "inactive") || (stF == 3 && p.Status != "obsolete") ||
 			(catF != "" && p.catLower != catF && p.catNameLower != catF) ||
@@ -927,15 +1000,37 @@ func (a *app) refreshResults(keepID int64) {
 				return false
 			}
 		}
+		switch enF {
+		case 1:
+			if sapRiskWarning(p) == "" {
+				return false
+			}
+		case 2:
+			if p.Enrich == nil || p.Enrich.SAPFollowUp == "" {
+				return false
+			}
+		case 3:
+			if p.Enrich == nil || !strings.EqualFold(p.Enrich.EplanGroup, "common") {
+				return false
+			}
+		case 4:
+			if p.Enrich == nil || !p.Enrich.HasMacro() {
+				return false
+			}
+		case 5:
+			if p.Enrich == nil || !p.Enrich.HasDims() {
+				return false
+			}
+		}
 		return true
 	}
 
 	var candIDs []int32
 	useIndex := false
-	if len(qTokens) > 0 && a.partGrams != nil {
+	if len(qTokens) > 0 && grams != nil {
 		for _, tk := range qTokens {
 			if len(tk.syns) == 0 {
-				if ids, ok := trigramCandidates(a.partGrams, tk.raw); ok && (!useIndex || len(ids) < len(candIDs)) {
+				if ids, ok := trigramCandidates(grams, tk.raw); ok && (!useIndex || len(ids) < len(candIDs)) {
 					candIDs, useIndex = ids, true
 				}
 			}
@@ -968,10 +1063,10 @@ func (a *app) refreshResults(keepID int64) {
 		}
 		if useIdx {
 			for _, id := range candIDs {
-				visit(a.parts[id])
+				visit(pool[id])
 			}
 		} else {
-			for _, p := range a.parts {
+			for _, p := range pool {
 				visit(p)
 			}
 		}
@@ -1000,7 +1095,7 @@ func (a *app) refreshResults(keepID int64) {
 	a.activeTokens = qTokens
 	a.matchInfo = matches
 	a.results, a.resultSel = filtered, -1
-	if keepID > 0 {
+	if keepID != 0 {
 		a.resultSel = slices.IndexFunc(filtered, func(p *Part) bool { return p.ID == keepID })
 	}
 	if a.resultSel == -1 && len(filtered) > 0 {
@@ -1010,6 +1105,11 @@ func (a *app) refreshResults(keepID int64) {
 	if a.resultSel >= 0 {
 		selID = filtered[a.resultSel].ID
 	}
+	extHits := 0
+	if !inExt && len(filtered) == 0 && len(qTokens) > 0 && len(a.extParts) > 0 {
+		extHits = a.countExtMatches(qTokens)
+	}
+	a.extHitCntSig.Set(extHits)
 	a.resultsSig.Set(filtered)
 	a.selectedIDSig.Set(selID)
 	a.filterVerSig.Set(a.filterVerSig.Peek() + 1)
@@ -1019,6 +1119,39 @@ func (a *app) refreshResults(keepID int64) {
 	if queryChanged && a.resultListEl != nil && len(filtered) > 0 {
 		a.resultListEl.ScrollTo(0, s.Start)
 	}
+}
+
+func (a *app) countExtMatches(qTokens []queryToken) int {
+	if len(qTokens) == 0 || len(a.extParts) == 0 {
+		return 0
+	}
+	var candIDs []int32
+	useIdx := false
+	if a.extGrams != nil {
+		for _, tk := range qTokens {
+			if len(tk.syns) == 0 {
+				if ids, ok := trigramCandidates(a.extGrams, tk.raw); ok && (!useIdx || len(ids) < len(candIDs)) {
+					candIDs, useIdx = ids, true
+				}
+			}
+		}
+	}
+	cnt := 0
+	if useIdx {
+		for _, id := range candIDs {
+			if scorePart(a.extParts[id], qTokens) > 0 {
+				cnt++
+			}
+		}
+	}
+	if cnt == 0 {
+		for _, p := range a.extParts {
+			if scorePart(p, qTokens) > 0 {
+				cnt++
+			}
+		}
+	}
+	return cnt
 }
 
 func compareNaturalBHS(a, b string) int {
@@ -1257,7 +1390,7 @@ func (a *app) setSortDesc(desc bool) {
 }
 
 func (a *app) clearFilters() {
-	a.filterStatus, a.filterCategory, a.filterMfr, a.filterTypes = 0, "", "", 0
+	a.filterStatus, a.filterCategory, a.filterMfr, a.filterTypes, a.filterEnrich = 0, "", "", 0, 0
 	a.cfg.CategoryFilter, a.cfg.ManufacturerFilter, a.cfg.DatasheetOnly = "", "", false
 	_ = saveConfig(a.exeDir, a.cfg)
 	a.refreshResults(0)
@@ -1345,6 +1478,20 @@ func (a *app) jumpToPart(number string) bool {
 			a.querySig.Set(number)
 			a.workbookSelSig.Set(-1)
 			a.sheetSelSig.Set(-1)
+			a.syncSheetChoices()
+			a.refreshResults(p.ID)
+			a.inspectorSig.Set(true)
+			a.detailScroll.ScrollTo(0, 0)
+			return true
+		}
+	}
+	for _, p := range a.extParts {
+		if strings.EqualFold(p.BHSNo, number) {
+			a.query, a.workbookSel, a.sheetSel, a.inspectorOpen = number, extWorkbookSel, -1, true
+			a.querySig.Set(number)
+			a.workbookSelSig.Set(extWorkbookSel)
+			a.sheetSelSig.Set(-1)
+			a.syncSheetChoices()
 			a.refreshResults(p.ID)
 			a.inspectorSig.Set(true)
 			a.detailScroll.ScrollTo(0, 0)
@@ -1383,6 +1530,16 @@ func (a *app) openAdd() {
 
 func (a *app) openEdit() {
 	if p := a.selectedPart(); p != nil {
+		if p.Origin == "eplan_sap" || p.ID < 0 {
+			draft := *p
+			draft.ID, draft.Origin, draft.SourceFile, draft.SourceSheet = 0, "manual", "", ""
+			if draft.Category == "EPLAN / SAP 扩展库" {
+				draft.Category = "Electronic"
+			}
+			a.editing, a.draft, a.formOpen = false, draft, true
+			a.formOpenSig.Set(true)
+			return
+		}
 		a.editing, a.draft, a.formOpen = true, *p, true
 		a.formOpenSig.Set(true)
 	}
@@ -1582,6 +1739,13 @@ func (a *app) locateExcelFile(filename string) {
 	mygo.Shell.ShowItemInFolder(resolved)
 }
 
+func (a *app) saveEnrichmentSettings(eplanText, sapText, imgDirText string) bool {
+	ep, sp, im := cleanPathEntry(eplanText), cleanPathEntry(sapText), cleanPathEntry(imgDirText)
+	changed := !strings.EqualFold(a.cfg.EplanExcelPath, ep) || !strings.EqualFold(a.cfg.SAPExcelPath, sp) || !strings.EqualFold(a.cfg.EplanImageDir, im)
+	a.cfg.EplanExcelPath, a.cfg.SAPExcelPath, a.cfg.EplanImageDir = ep, sp, im
+	return changed
+}
+
 func (a *app) triggerSync(dryRun bool) {
 	a.syncModalOpen = true
 	a.syncOpenSig.Set(true)
@@ -1590,7 +1754,7 @@ func (a *app) triggerSync(dryRun bool) {
 	a.syncResultSig.Set(nil)
 	a.syncErrSig.Set("")
 	go func() {
-		res, err := syncExcelMasterlist(context.Background(), a.store, a.exeDir, a.cfg.MasterlistPaths, a.cfg.ExcludedWorkbooks, dryRun)
+		res, err := syncAllSources(context.Background(), a.store, a.exeDir, a.cfg.MasterlistPaths, a.cfg.ExcludedWorkbooks, a.cfg.EplanExcelPath, a.cfg.SAPExcelPath, dryRun)
 		a.publish(func() {
 			a.syncRunningSig.Set(false)
 			if err != nil {
@@ -1598,7 +1762,7 @@ func (a *app) triggerSync(dryRun bool) {
 				return
 			}
 			a.syncResultSig.Set(res)
-			if !dryRun && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0) {
+			if !dryRun && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0 || res.EnrichEplanRows > 0 || res.EnrichSAPRows > 0) {
 				_ = a.reload(0)
 			}
 		})

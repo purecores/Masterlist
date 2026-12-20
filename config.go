@@ -46,6 +46,9 @@ type Config struct {
 	AutoSyncMinutes       int      `json:"auto_sync_minutes"`
 	FontScale             float64  `json:"font_scale"`
 	ExcludedWorkbooks     []string `json:"excluded_workbooks"`
+	EplanExcelPath        string   `json:"eplan_excel_path"`
+	SAPExcelPath          string   `json:"sap_excel_path"`
+	EplanImageDir         string   `json:"eplan_image_dir"`
 }
 
 func defaultConfig() Config {
@@ -92,6 +95,9 @@ func loadConfig(exeDir string) Config {
 	if len(loaded.ExcludedWorkbooks) > 0 {
 		cfg.ExcludedWorkbooks = cleanPathList(loaded.ExcludedWorkbooks)
 	}
+	cfg.EplanExcelPath = cleanPathEntry(loaded.EplanExcelPath)
+	cfg.SAPExcelPath = cleanPathEntry(loaded.SAPExcelPath)
+	cfg.EplanImageDir = cleanPathEntry(loaded.EplanImageDir)
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(data, &raw) == nil {
 		for k, dst := range map[string]*bool{
@@ -113,6 +119,10 @@ func saveConfig(exeDir string, cfg Config) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(exeDir, "config.json"), data, 0o666)
+}
+
+func cleanPathEntry(p string) string {
+	return strings.Trim(strings.TrimSpace(p), `"'`)
 }
 
 func cleanPathList(list []string) []string {
@@ -351,6 +361,7 @@ var (
 	cAccentBg     = s.LightDark(s.Hex("#EAF1F8"), s.RGBA(86, 148, 224, 0.16))
 	cSuccess      = s.LightDark(s.Hex("#2C6E4F"), s.Hex("#4FB488"))
 	cSuccessText  = s.LightDark(s.Hex("#1F5A3E"), s.Hex("#7ACDA6"))
+	cSuccessBg    = s.LightDark(s.RGBA(44, 110, 79, 0.11), s.RGBA(79, 180, 136, 0.16))
 	cWarning      = s.LightDark(s.Hex("#8A5A12"), s.Hex("#D9A441"))
 	cWarningText  = s.LightDark(s.Hex("#744A0C"), s.Hex("#EBC16E"))
 	cWarningBg    = s.LightDark(s.RGBA(138, 90, 18, 0.10), s.RGBA(217, 164, 65, 0.12))

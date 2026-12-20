@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/xuri/excelize/v2"
 )
 
 func TestPDFScannerRecursiveAndCache(t *testing.T) {
@@ -733,5 +735,126 @@ func TestSearchChangeAutoScrollsToTop(t *testing.T) {
 	tt.Frame()
 	if a.resultSel != 0 {
 		t.Errorf("after search change expected resultSel=0, got %d", a.resultSel)
+	}
+}
+
+func TestEplanSAPEnrichmentAndExtendedLibrary(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Seed 1 active Masterlist part with blank Price/SpareLevel/OrderNo/AlternateNo.
+	p1 := &Part{
+		BHSNo: "851160675", DescriptionCN: "模拟量输出模块", Spec: "EL4004",
+		Category: "PLC", Status: "active", Origin: "import",
+		SourceFile: "Master E-list_PLC.xlsx", SourceSheet: "IO",
+	}
+	if _, err := store.SavePart(ctx, p1, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build minimal EPLAN & SAP Excel files (1 matched part + 1 extended-only replacement part).
+	epPath := filepath.Join(tmp, "eplan.xlsx")
+	ef := excelize.NewFile()
+	ef.SetSheetName("Sheet1", "EplSheet")
+	for r, row := range [][]any{
+		{"", "Variant", "Group number", "Product grouping", "Part number", "Manufacturer", "Type number", "Order number", "Part: Designation 1 en_US", "Technical characteristics", "Part: Designation 2 en_US", "Part: Designation 3 en_US", "Image file", "Schematic macro", "Graphical macro", "Width", "Height", "Depth"},
+		{"1/1", "1", "Common", "1/26/1", "851160675", "Beckhoff", "EL4004", "ORD-EL4004", "Analog output terminal", "0-10V", "4 outputs", "4AO", `$(MD_IMG)\Beckhoff\EL4004.png`, `$(MD_MACROS)\Beckhoff\EL4004.ema`, `$(MD_MACROS)\Beckhoff\EL4004.ema`, 12, 100, 68},
+		{"1/2", "1", "Common", "1/26/1", "851216124", "Beckhoff", "EL4004-NEW", "ORD-EL4004-NEW", "Analog output terminal V2", "0-10V", "4 outputs V2", "4AO", "", `$(MD_MACROS)\Beckhoff\EL4004V2.ema`, "", 12, 100, 68},
+	} {
+		for c, v := range row {
+			cell, _ := excelize.CoordinatesToCellName(c+1, r+1)
+			_ = ef.SetCellValue("EplSheet", cell, v)
+		}
+	}
+	if err := ef.SaveAs(epPath); err != nil {
+		t.Fatal(err)
+	}
+	_ = ef.Close()
+
+	sapPath := filepath.Join(tmp, "sap.xlsx")
+	sf := excelize.NewFile()
+	sf.SetSheetName("Sheet1", "Data")
+	for r, row := range [][]any{
+		{"Material", "Plnt", "Material Description", "Spare part flag (MM)", "Net Price", "Old material no.", "Follow-Up Material", "Plant-Specific Material Status", "ProcType", "manufacturer name", "Size/dimensions"},
+		{"851160675", "6100", "OUTPUT MODULE 4 AO 0-10V", "A", 953.37, "171999", "851216124", "98", "F", "BECKHOFF", "4 AO 0-10V"},
+		{"851216124", "6100", "OUTPUT MODULE 4 AO NEW", "A", 980.50, "851160675", "", "50", "F", "BECKHOFF", "4 AO 0-10V"},
+	} {
+		for c, v := range row {
+			cell, _ := excelize.CoordinatesToCellName(c+1, r+1)
+			_ = sf.SetCellValue("Data", cell, v)
+		}
+	}
+	if err := sf.SaveAs(sapPath); err != nil {
+		t.Fatal(err)
+	}
+	_ = sf.Close()
+
+	// 1. Sync enrichment into SQLite; second sync skips via SHA-256 fingerprint.
+	st1, err := syncEnrichmentWorkbooks(ctx, store, tmp, epPath, sapPath, false)
+	if err != nil {
+		t.Fatalf("syncEnrichmentWorkbooks failed: %v", err)
+	}
+	if st1.EplanRows != 2 || st1.SAPRows != 2 || st1.Merged != 2 {
+		t.Fatalf("unexpected sync stats: %+v", st1)
+	}
+	st2, err := syncEnrichmentWorkbooks(ctx, store, tmp, epPath, sapPath, false)
+	if err != nil || !st2.Skipped {
+		t.Fatalf("expected second enrichment sync to skip via fingerprint, got %+v err=%v", st2, err)
+	}
+
+	// 2. LoadAll enriches Masterlist part non-destructively.
+	parts, books, summary, err := store.LoadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 1 || parts[0].Price != "953.37" || parts[0].SpareLevel != "A" || parts[0].OrderNo != "ORD-EL4004" || parts[0].AlternateNo != "171999" {
+		t.Fatalf("unexpected enriched part fields: %+v", parts[0])
+	}
+	if warn := sapRiskWarning(parts[0]); warn != "SAP 98" {
+		t.Fatalf("expected SAP risk warning 'SAP 98', got %q", warn)
+	}
+
+	// 3. App loads Masterlist + Extended Library (1 extra part: 851216124).
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = tmp
+	a.store = store
+	a.loading = false
+	a.applyLoaded(parts, books, summary, 0, "", "")
+	if len(a.extParts) != 1 || a.extParts[0].BHSNo != "851216124" {
+		t.Fatalf("expected 1 extended part 851216124, got %+v", a.extParts)
+	}
+
+	// 4. Filter SAP risk parts surfaces 851160675.
+	a.filterEnrich = 1
+	a.refreshResults(0)
+	if len(a.results) != 1 || a.results[0].BHSNo != "851160675" {
+		t.Fatalf("SAP risk filter gave %+v, want [851160675]", a.results)
+	}
+	a.filterEnrich = 0
+	a.refreshResults(0)
+
+	// 5. Searching an extended-only part in Masterlist surfaces extHitCntSig=1; jumpToPart jumps straight into extended library.
+	a.query = "EL4004-NEW"
+	a.refreshResults(0)
+	if len(a.results) != 0 || a.extHitCntSig.Peek() != 1 {
+		t.Fatalf("expected 0 Masterlist hits and 1 ext hit, got %d / %d", len(a.results), a.extHitCntSig.Peek())
+	}
+	if !a.jumpToPart("851216124") {
+		t.Fatalf("jumpToPart('851216124') failed to jump into extended library")
+	}
+	if a.workbookSel != extWorkbookSel || a.selectedPart() == nil || a.selectedPart().BHSNo != "851216124" {
+		t.Fatalf("after jumpToPart expected extWorkbookSel with 851216124, got sel=%d part=%+v", a.workbookSel, a.selectedPart())
+	}
+
+	// 6. Render in MyGo UI Tester: verify SAP/EPLAN cards, risk pill, and extended library sidebar item.
+	a.selectWorkbook(-1)
+	a.query = ""
+	a.refreshResults(0)
+	tt := ui.NewTester(a.view, 1360, 860)
+	for _, want := range []string{"EPLAN / SAP 扩展库", "SAP 98", "SAP 物料主数据", "EPLAN 部件库", "12 × 100 × 68 mm"} {
+		if !tt.HasText(want) {
+			t.Errorf("UI missing expected enrichment text %q", want)
+		}
 	}
 }

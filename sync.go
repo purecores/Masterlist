@@ -37,6 +37,9 @@ type SyncResult struct {
 	UnchangedParts    int      `json:"unchanged_parts"`
 	ManualPreserved   int      `json:"manual_preserved"`
 	ExcludedPruned    int      `json:"excluded_pruned"`
+	EnrichEplanRows   int      `json:"enrich_eplan_rows"`
+	EnrichSAPRows     int      `json:"enrich_sap_rows"`
+	EnrichMerged      int      `json:"enrich_merged"`
 	Errors            []string `json:"errors"`
 	SummaryMessage    string   `json:"summary_message"`
 	DryRun            bool     `json:"dry_run"`
@@ -782,7 +785,6 @@ func openWorkbookCOM(path, password string, closeAfter bool) (readOnly bool, err
 		if closeAfter {
 			_, _ = oleutil.CallMethod(wb, "Close", false)
 		}
-		wb.Release()
 	}
 	opened.Clear()
 	if closeAfter {
@@ -1138,6 +1140,28 @@ func (a *app) stopAutoSync() {
 
 func (a *app) restartAutoSync() { a.stopAutoSync(); a.startAutoSync() }
 
+func syncAllSources(ctx context.Context, store *Store, exeDir string, paths, excluded []string, eplanPath, sapPath string, dryRun bool) (*SyncResult, error) {
+	res, err := syncExcelMasterlist(ctx, store, exeDir, paths, excluded, dryRun)
+	if err != nil {
+		return res, err
+	}
+	est, eErr := syncEnrichmentWorkbooks(ctx, store, exeDir, eplanPath, sapPath, dryRun)
+	res.Errors = append(res.Errors, est.Errors...)
+	res.EnrichEplanRows, res.EnrichSAPRows, res.EnrichMerged = est.EplanRows, est.SAPRows, est.Merged
+	if eErr != nil {
+		res.Errors = append(res.Errors, "同步 EPLAN/SAP 增强库失败: "+eErr.Error())
+	} else if est.EplanRows > 0 || est.SAPRows > 0 {
+		note := fmt.Sprintf(" EPLAN/SAP 增强库：EPLAN %s 条、SAP %s 条，合并覆盖 %s 件物料。",
+			formatInt(est.EplanRows), formatInt(est.SAPRows), formatInt(est.Merged))
+		if res.FilesScanned == 0 {
+			res.SummaryMessage = "已同步 EPLAN/SAP 增强库：" + strings.TrimSpace(note)
+		} else {
+			res.SummaryMessage += note
+		}
+	}
+	return res, nil
+}
+
 func (a *app) runAutoSync() {
 	if a.store == nil || a.cfg.AutoSyncMinutes <= 0 {
 		return
@@ -1150,13 +1174,14 @@ func (a *app) runAutoSync() {
 	a.autoSync.jobRunning = true
 	a.autoSync.mu.Unlock()
 	store, exeDir, paths, excl := a.store, a.exeDir, slices.Clone(a.cfg.MasterlistPaths), slices.Clone(a.cfg.ExcludedWorkbooks)
+	epPath, sapPath := a.cfg.EplanExcelPath, a.cfg.SAPExcelPath
 	go func() {
-		res, err := syncExcelMasterlist(context.Background(), store, exeDir, paths, excl, false)
+		res, err := syncAllSources(context.Background(), store, exeDir, paths, excl, epPath, sapPath, false)
 		a.publish(func() {
 			a.autoSync.mu.Lock()
 			a.autoSync.jobRunning = false
 			a.autoSync.mu.Unlock()
-			if err == nil && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0) {
+			if err == nil && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0 || res.EnrichEplanRows > 0 || res.EnrichSAPRows > 0) {
 				_ = a.reload(0)
 			}
 		})

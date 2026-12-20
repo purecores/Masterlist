@@ -138,6 +138,49 @@ func TestRealDataEndToEnd(t *testing.T) {
 		t.Errorf("datasheet filter hits=%d, want %d", len(a.results), matchedParts)
 	}
 
+	// Optional real EPLAN + SAP enrichment verification.
+	if epFile, sapFile := os.Getenv("MASTERLIST_TEST_EPLAN"), os.Getenv("MASTERLIST_TEST_SAP"); epFile != "" || sapFile != "" {
+		te0 := time.Now()
+		est, err := syncEnrichmentWorkbooks(ctx, store, workDir, epFile, sapFile, false)
+		de1 := time.Since(te0)
+		if err != nil {
+			t.Fatalf("syncEnrichmentWorkbooks failed: %v", err)
+		}
+		t.Logf("EPLAN/SAP SYNC: elapsed=%v eplan=%d sap=%d merged=%d errs=%d", de1, est.EplanRows, est.SAPRows, est.Merged, len(est.Errors))
+
+		te1 := time.Now()
+		est2, err := syncEnrichmentWorkbooks(ctx, store, workDir, epFile, sapFile, false)
+		de2 := time.Since(te1)
+		t.Logf("EPLAN/SAP INCREMENTAL SKIP: elapsed=%v skipped=%v", de2, est2.Skipped)
+		if err != nil || !est2.Skipped {
+			t.Errorf("expected incremental enrichment skip, got skipped=%v err=%v", est2.Skipped, err)
+		}
+
+		te2 := time.Now()
+		eParts, eBooks, eSum, err := store.LoadAll(ctx)
+		de3 := time.Since(te2)
+		if err != nil {
+			t.Fatalf("LoadAll with enrichment failed: %v", err)
+		}
+		riskCnt, enrichedCnt := 0, 0
+		for _, p := range eParts {
+			if p.Enrich != nil {
+				enrichedCnt++
+			}
+			if sapRiskWarning(p) != "" {
+				riskCnt++
+			}
+		}
+		a.store = store
+		a.applyLoaded(eParts, eBooks, eSum, 0, "", "")
+		t.Logf("LOAD WITH ENRICHMENT: elapsed=%v enriched=%d/%d sapRisks=%d extLibrary=%d",
+			de3, enrichedCnt, len(eParts), riskCnt, len(a.extParts))
+		if enrichedCnt == 0 || len(a.extParts) == 0 {
+			t.Errorf("expected enriched Masterlist parts and extended library, got enriched=%d ext=%d", enrichedCnt, len(a.extParts))
+		}
+		tt.Frame()
+	}
+
 	// Open settings and file list dialogs in UI Tester.
 	a.openDatasheetSettings()
 	tt.Frame()

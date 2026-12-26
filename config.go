@@ -5,9 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 )
 
 type SortMode string
@@ -23,7 +20,9 @@ const (
 	defaultMasterlistPath         = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.2_Master list-总表`
 	defaultDatasheetA             = `D:\Knowledge\MM01\Datasheet`
 	defaultDatasheetB             = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.1_Data sheet`
-	uiRadius              float32 = 4
+	uiRadius              float32 = 8
+	uiFont                        = "Inter, Noto Sans SC, Segoe UI Variable, Microsoft YaHei UI, sans-serif"
+	monoFont                      = "Maple Mono, JetBrains Mono, Consolas, monospace"
 )
 
 type Config struct {
@@ -49,13 +48,19 @@ type Config struct {
 	EplanExcelPath        string   `json:"eplan_excel_path"`
 	SAPExcelPath          string   `json:"sap_excel_path"`
 	EplanImageDir         string   `json:"eplan_image_dir"`
+	ColorTheme            string   `json:"color_theme"`
+	SurfaceStyle          string   `json:"surface_style"`
+	ListDensity           string   `json:"list_density"`
+	SplitTechParams       bool     `json:"split_tech_params"`
 }
 
 func defaultConfig() Config {
 	return Config{
 		DatasheetPaths:  []string{defaultDatasheetA, defaultDatasheetB},
 		MasterlistPaths: []string{defaultMasterlistPath},
-		Theme:           "auto", TrayEnabled: true, CloseToTray: true,
+		Theme:           "auto", ColorTheme: defaultColorThemeID,
+		SurfaceStyle: "frost", ListDensity: "compact",
+		TrayEnabled: true, CloseToTray: true,
 		SortMode: SortBHS, SortDesc: true, DetailPinned: true, AutoSyncMinutes: 60, FontScale: 1.0,
 	}
 }
@@ -98,12 +103,22 @@ func loadConfig(exeDir string) Config {
 	cfg.EplanExcelPath = cleanPathEntry(loaded.EplanExcelPath)
 	cfg.SAPExcelPath = cleanPathEntry(loaded.SAPExcelPath)
 	cfg.EplanImageDir = cleanPathEntry(loaded.EplanImageDir)
+	if strings.TrimSpace(loaded.ColorTheme) != "" {
+		cfg.ColorTheme = strings.ToLower(strings.TrimSpace(loaded.ColorTheme))
+	}
+	if loaded.SurfaceStyle == "frost" || loaded.SurfaceStyle == "clean" {
+		cfg.SurfaceStyle = loaded.SurfaceStyle
+	}
+	if loaded.ListDensity == "compact" || loaded.ListDensity == "comfort" {
+		cfg.ListDensity = loaded.ListDensity
+	}
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(data, &raw) == nil {
 		for k, dst := range map[string]*bool{
 			"sort_desc": &cfg.SortDesc, "tray_enabled": &cfg.TrayEnabled, "close_to_tray": &cfg.CloseToTray,
 			"read_only_pdf": &cfg.ReadOnlyPDF, "datasheet_only": &cfg.DatasheetOnly,
 			"detail_pinned": &cfg.DetailPinned, "open_excel_password": &cfg.OpenExcelPassword,
+			"split_tech_params": &cfg.SplitTechParams,
 		} {
 			if v, ok := raw[k]; ok {
 				_ = json.Unmarshal(v, dst)
@@ -333,70 +348,13 @@ func cleanPDFReaderArgument(p string) string {
 	return p
 }
 
-// Theme & Palette — drafting paper (light) and blueprint ink (dark).
+// Palette kept for backward compatibility with existing unit tests.
 type Palette struct{ IsDark bool }
 
 var (
-	lightPalette  = Palette{IsDark: false}
-	darkPalette   = Palette{IsDark: true}
-	cAppBg        = s.LightDark(s.Hex("#E6E4DE"), s.Hex("#0B0F14"))
-	cSidebarBg    = s.LightDark(s.Hex("#EFEDE7"), s.Hex("#10161D"))
-	cMainBg       = s.LightDark(s.Hex("#F7F6F2"), s.Hex("#0E141A"))
-	cStatusBarBg  = s.LightDark(s.Hex("#EDEBE5"), s.Hex("#0A0E13"))
-	cSurface      = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#161E26"))
-	cSurfaceHover = s.LightDark(s.Hex("#F1EFE9"), s.Hex("#1C2630"))
-	cRowEven      = s.LightDark(s.Hex("#F7F6F2"), s.Hex("#0E141A"))
-	cRowOdd       = s.LightDark(s.Hex("#F2F1EC"), s.Hex("#111820"))
-	cRowHover     = s.LightDark(s.Hex("#EDF0F3"), s.Hex("#16202A"))
-	cRowSelected  = s.LightDark(s.Hex("#E3ECF7"), s.Hex("#12283F"))
-	cBorder       = s.LightDark(s.Hex("#D6D2C8"), s.RGBA(214, 226, 236, 0.14))
-	cBorderSubtle = s.LightDark(s.Hex("#E2DFD7"), s.RGBA(214, 226, 236, 0.07))
-	cBorderStrong = s.LightDark(s.Hex("#B9B4A8"), s.RGBA(214, 226, 236, 0.26))
-	cText         = s.LightDark(s.Hex("#1A1B1D"), s.Hex("#E8ECEF"))
-	cTextMuted    = s.LightDark(s.Hex("#575A5E"), s.Hex("#9AA7B2"))
-	cTextFaint    = s.LightDark(s.Hex("#83878C"), s.Hex("#6E7D8A"))
-	cAccent       = s.LightDark(s.Hex("#164F8C"), s.Hex("#6BA6F2"))
-	cAccentHover  = s.LightDark(s.Hex("#123F70"), s.Hex("#8CBDFC"))
-	cAccentText   = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#0B0F14"))
-	cAccentBg     = s.LightDark(s.Hex("#EAF1F8"), s.RGBA(86, 148, 224, 0.16))
-	cSuccess      = s.LightDark(s.Hex("#2C6E4F"), s.Hex("#4FB488"))
-	cSuccessText  = s.LightDark(s.Hex("#1F5A3E"), s.Hex("#7ACDA6"))
-	cSuccessBg    = s.LightDark(s.RGBA(44, 110, 79, 0.11), s.RGBA(79, 180, 136, 0.16))
-	cWarning      = s.LightDark(s.Hex("#8A5A12"), s.Hex("#D9A441"))
-	cWarningText  = s.LightDark(s.Hex("#744A0C"), s.Hex("#EBC16E"))
-	cWarningBg    = s.LightDark(s.RGBA(138, 90, 18, 0.10), s.RGBA(217, 164, 65, 0.12))
-	cMatchBg      = s.LightDark(s.Hex("#FDE68A"), s.RGBA(234, 179, 8, 0.32))
-	cMatchText    = s.LightDark(s.Hex("#78350F"), s.Hex("#FEF08A"))
-	cMatchFuzzyBg = s.LightDark(s.RGBA(22, 79, 140, 0.14), s.RGBA(96, 165, 250, 0.24))
-	cMatchFuzzyTx = s.LightDark(s.Hex("#164F8C"), s.Hex("#93C5FD"))
-	cDanger       = s.LightDark(s.Hex("#9B2C24"), s.Hex("#D96A62"))
-	cDangerText   = s.LightDark(s.Hex("#7F221B"), s.Hex("#EE9189"))
-	cDangerBg     = s.LightDark(s.RGBA(155, 44, 36, 0.10), s.RGBA(217, 106, 98, 0.14))
-	cDangerBorder = s.LightDark(s.RGBA(155, 44, 36, 0.30), s.RGBA(217, 106, 98, 0.35))
-	cModalShadow  = s.RGBA(0, 0, 0, 0.35)
-	themeLight    = buildTheme(true)
-	themeDark     = buildTheme(false)
+	lightPalette = Palette{IsDark: false}
+	darkPalette  = Palette{IsDark: true}
 )
-
-func buildTheme(isLight bool) *ui.Theme {
-	var t ui.Theme
-	if isLight {
-		t = *ui.LightTheme()
-		t.Background, t.Surface, t.SurfaceHover, t.SurfacePressed = s.Hex("#F7F6F2"), s.Hex("#FFFFFF"), s.Hex("#F1EFE9"), s.Hex("#E4E1D9")
-		t.Border, t.Text, t.TextMuted = s.Hex("#D6D2C8"), s.Hex("#1A1B1D"), s.Hex("#575A5E")
-		t.Accent, t.AccentHover, t.AccentPressed, t.AccentText = s.Hex("#164F8C"), s.Hex("#123F70"), s.Hex("#0E3157"), s.Hex("#FFFFFF")
-		t.Selection, t.Scrollbar = s.Hex("#E3ECF7"), s.RGBA(26, 27, 29, 0.22)
-	} else {
-		t = *ui.DarkTheme()
-		t.Background, t.Surface, t.SurfaceHover, t.SurfacePressed = s.Hex("#0E141A"), s.Hex("#161E26"), s.Hex("#1C2630"), s.Hex("#233042")
-		t.Border, t.Text, t.TextMuted = s.RGBA(214, 226, 236, 0.14), s.Hex("#E8ECEF"), s.Hex("#9AA7B2")
-		t.Accent, t.AccentHover, t.AccentPressed, t.AccentText = s.Hex("#6BA6F2"), s.Hex("#8CBDFC"), s.Hex("#4E8CD8"), s.Hex("#0B0F14")
-		t.Selection, t.Scrollbar = s.Hex("#12283F"), s.RGBA(232, 236, 239, 0.20)
-	}
-	t.Radius, t.Spacing, t.FontSize = uiRadius, 4, 13
-	t.Font = "Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif"
-	return &t
-}
 
 func clampFontScale(v float64) float32 {
 	if v == 0 {

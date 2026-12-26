@@ -29,13 +29,13 @@ func TestView(t *testing.T) {
 	a.refreshResults(0)
 
 	tt := ui.NewTester(a.view, 1280, 760)
-	if !tt.HasText("电气柜元件库") {
+	if !tt.HasText("Masterlist") {
 		t.Errorf("texts %q missing header", tt.Texts())
 	}
-	if !tt.HasText("全部器件") {
-		t.Errorf("texts %q missing all sources", tt.Texts())
+	if !tt.HasText("全部") {
+		t.Errorf("texts %q missing all tab", tt.Texts())
 	}
-	if err := tt.Click("+ 新增器件"); err != nil {
+	if err := tt.Click("+ 新增"); err != nil {
 		t.Fatal(err)
 	}
 	if !a.formOpen {

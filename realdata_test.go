@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,7 +115,7 @@ func TestRealDataEndToEnd(t *testing.T) {
 	tt := ui.NewTester(a.view, 1360, 860)
 	d7 := time.Since(t6)
 	t.Logf("UI FIRST FRAME (%d parts, %d books): elapsed=%v", len(parts), len(books), d7)
-	if !tt.HasText("电气柜元件库") || !tt.HasText("全部器件") {
+	if !tt.HasText("Masterlist") || !tt.HasText("全部") {
 		t.Errorf("UI missing expected header texts")
 	}
 
@@ -188,7 +190,97 @@ func TestRealDataEndToEnd(t *testing.T) {
 	a.settingsOpenSig.Set(false)
 	a.openFileList()
 	tt.Frame()
-	if !tt.HasText("数据手册文件列表") {
+	if !tt.HasText("数据手册") {
 		t.Errorf("file list dialog did not render")
+	}
+
+	if shotDir := os.Getenv("MASTERLIST_SHOT_DIR"); shotDir != "" {
+		a.fileListOpenSig.Set(false)
+		registerAppFonts(workDir)
+		initHeadingDict(workDir)
+		_ = os.MkdirAll(shotDir, 0o755)
+		saveShot := func(name string) {
+			tt.Frame()
+			tt.Advance(400 * time.Millisecond)
+			img := tt.Image()
+			f, err := os.Create(filepath.Join(shotDir, name))
+			if err != nil {
+				t.Errorf("create shot %s: %v", name, err)
+				return
+			}
+			_ = png.Encode(f, img)
+			_ = f.Close()
+		}
+		tt.SetScale(1.5)
+		a.query, a.filterTypes = "", 0
+		a.querySig.Set("")
+		a.cfg.SplitTechParams = true
+		a.splitTechSig.Set(true)
+		a.cfg.Theme = "light"
+		a.setColorTheme("coloros")
+		a.setSurfaceStyle("frost")
+		a.setListDensity("compact")
+		// Select a multi-sheet workbook & part with comma-separated tech params (e.g. 851279419: 5-5.2mm, White, Plain).
+		multiIdx := -1
+		for i, b := range a.books {
+			if len(b.Sheets) >= 6 {
+				multiIdx = i
+				break
+			}
+		}
+		if multiIdx >= 0 {
+			a.selectWorkbook(multiIdx)
+		} else {
+			a.selectWorkbook(-1)
+		}
+		var commaID int64
+		for _, p := range a.results {
+			if p.Enrich != nil && len(splitCommaParams(p.Enrich.EplanAllTech())) >= 2 {
+				commaID = p.ID
+				break
+			}
+		}
+		if commaID != 0 {
+			a.selectedIDSig.Set(commaID)
+		}
+		saveShot("coloros-liquid-light.png")
+
+		// HarmonyOS Light Field (Light) with comma-split tech params & bilingual heading.
+		a.selectWorkbook(-1)
+		a.setColorTheme("harmony")
+		var longCommaID int64
+		for _, p := range a.results {
+			if p.Enrich != nil && len(splitCommaParams(p.Enrich.EplanAllTech())) >= 2 && strings.TrimSpace(p.Manufacturer) != "" {
+				longCommaID = p.ID
+				break
+			}
+		}
+		if longCommaID != 0 {
+			a.selectedIDSig.Set(longCommaID)
+		}
+		saveShot("harmony-light-field.png")
+
+		// HarmonyOS Light Field (Dark) with SAP 99 red status & follow-up jump.
+		a.cfg.Theme = "dark"
+		a.setColorTheme("harmony")
+		var blockedID int64
+		for _, p := range a.results {
+			if p.Enrich != nil && p.Enrich.IsSAPBlocked() && p.Enrich.SAPFollowUp != "" {
+				blockedID = p.ID
+				break
+			}
+		}
+		if blockedID != 0 {
+			a.selectedIDSig.Set(blockedID)
+		}
+		saveShot("harmony-dark-field.png")
+
+		// Settings dialog showing all 6 themes (3x2 grid) & new comma-split toggle.
+		a.cfg.Theme = "light"
+		a.setColorTheme("coloros")
+		a.openDatasheetSettings()
+		saveShot("settings-v9.png")
+		a.datasheetModalOpen = false
+		a.settingsOpenSig.Set(false)
 	}
 }

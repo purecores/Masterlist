@@ -540,13 +540,10 @@ func TestFuzzySearchMatchHighlightsAndBadges(t *testing.T) {
 		t.Errorf("hidden Remark badge = %q, want 备注", mi.badgeLabel)
 	}
 
-	// 3. Render in MyGo UI Tester to verify search strip, legend, badges, and detail panel.
+	// 3. Render in MyGo UI Tester to verify badges, detail panel, and clean layout.
 	a.query = "simens 接触器"
 	a.refreshResults(0)
 	tt := ui.NewTester(a.view, 1360, 860)
-	if !tt.HasText("按相关度排序") || !tt.HasText("全字") || !tt.HasText("模糊") {
-		t.Errorf("expected search status strip & legend in UI")
-	}
 	if !tt.HasText("容错") {
 		t.Errorf("expected fuzzy match pill '容错' in UI")
 	}
@@ -561,8 +558,8 @@ func TestFuzzySearchMatchHighlightsAndBadges(t *testing.T) {
 	a.query = ""
 	a.refreshResults(0)
 	tt.Frame()
-	if tt.HasText("按相关度排序") {
-		t.Errorf("search status strip should hide after clearing query")
+	if tt.HasText("英文名") {
+		t.Errorf("hidden-field pill should clear after clearing query")
 	}
 }
 
@@ -814,6 +811,24 @@ func TestEplanSAPEnrichmentAndExtendedLibrary(t *testing.T) {
 	if warn := sapRiskWarning(parts[0]); warn != "SAP 98" {
 		t.Fatalf("expected SAP risk warning 'SAP 98', got %q", warn)
 	}
+	// Verify EPLAN column semantics (I=Heading, K+L+J=all tech params; image/macro/W/H/D ignored) & SAP clean desc.
+	en := parts[0].Enrich
+	if en.EplanHeading() != "Analog output terminal" {
+		t.Errorf("EplanHeading = %q, want 'Analog output terminal'", en.EplanHeading())
+	}
+	if got := en.EplanAllTech(); got != "0-10V, 4 outputs, 4AO" {
+		t.Errorf("EplanAllTech = %q, want '0-10V, 4 outputs, 4AO'", got)
+	}
+	if en.EplanImage != "" || en.EplanSMacro != "" || en.EplanGMacro != "" || en.EplanWidth != 0 || en.EplanHeight != 0 || en.EplanDepth != 0 {
+		t.Errorf("EPLAN image/macros/dims should be ignored, got img=%q sm=%q gm=%q dims=(%v,%v,%v)",
+			en.EplanImage, en.EplanSMacro, en.EplanGMacro, en.EplanWidth, en.EplanHeight, en.EplanDepth)
+	}
+	if got := en.SAPCleanDesc(); got != "OUTPUT MODULE" {
+		t.Errorf("SAPCleanDesc = %q, want 'OUTPUT MODULE'", got)
+	}
+	if got := sapCleanDesc("SOFTWARE WINCC PACKAGE V7.5 128 VAR. ASI", "WINCC PACKAGE V7.5 128 VAR. ASIA"); got != "SOFTWARE" {
+		t.Errorf("sapCleanDesc 40-char truncation = %q, want 'SOFTWARE'", got)
+	}
 
 	// 3. App loads Masterlist + Extended Library (1 extra part: 851216124).
 	a := newApp("data/masterlist.db", "", false)
@@ -847,14 +862,228 @@ func TestEplanSAPEnrichmentAndExtendedLibrary(t *testing.T) {
 		t.Fatalf("after jumpToPart expected extWorkbookSel with 851216124, got sel=%d part=%+v", a.workbookSel, a.selectedPart())
 	}
 
-	// 6. Render in MyGo UI Tester: verify SAP/EPLAN cards, risk pill, and extended library sidebar item.
+	// 6. Render in MyGo UI Tester: verify SAP/EPLAN sections, risk pill, and extended library tab.
 	a.selectWorkbook(-1)
 	a.query = ""
 	a.refreshResults(0)
 	tt := ui.NewTester(a.view, 1360, 860)
-	for _, want := range []string{"EPLAN / SAP 扩展库", "SAP 98", "SAP 物料主数据", "EPLAN 部件库", "12 × 100 × 68 mm"} {
+	for _, want := range []string{"扩展库", "SAP 98", "98", "SAP", "EPLAN", "OUTPUT MODULE", "Analog output terminal", "0-10V, 4 outputs, 4AO", "ORD-EL4004", "原表信息"} {
 		if !tt.HasText(want) {
 			t.Errorf("UI missing expected enrichment text %q", want)
 		}
+	}
+	for _, unwanted := range []string{"12 × 100 × 68", "EL4004.ema", "外形尺寸", "原理图宏", "图形宏", "供货"} {
+		if tt.HasText(unwanted) {
+			t.Errorf("UI should not display ignored/duplicated field %q", unwanted)
+		}
+	}
+}
+
+func TestSurfaceAndDensitySwitchesAndCompactAlignment(t *testing.T) {
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
+	a.loading = false
+	a.parts = []*Part{
+		{ID: 1, BHSNo: "851160675", DescriptionCN: "微型断路器 3P 16A", Spec: "5SY4316-7", Manufacturer: "Siemens", Status: "active"},
+		{ID: 2, BHSNo: "143655355", DescriptionCN: "直流微型断路器 2P 10A", Spec: "S202M-C10UC", Manufacturer: "ABB", Status: "active"},
+	}
+	for _, p := range a.parts {
+		p.prepare()
+	}
+	a.refreshResults(0)
+
+	w := computeCompactWidths(960, a.parts)
+	for i, cw := range w {
+		if cw <= 0 {
+			t.Fatalf("compact width[%d] = %v, want > 0", i, cw)
+		}
+	}
+
+	tt := ui.NewTester(a.view, 1360, 860)
+	if !tt.HasText("·") {
+		t.Errorf("compact single-row mode should render center alignment dot")
+	}
+	a.setSurfaceStyle("clean")
+	a.setListDensity("comfort")
+	tt.Frame()
+	if a.cfg.SurfaceStyle != "clean" || a.cfg.ListDensity != "comfort" {
+		t.Errorf("expected persisted clean/comfort, got %q/%q", a.cfg.SurfaceStyle, a.cfg.ListDensity)
+	}
+	loaded := loadConfig(a.exeDir)
+	if loaded.SurfaceStyle != "clean" || loaded.ListDensity != "comfort" {
+		t.Errorf("loadConfig gave %q/%q, want clean/comfort", loaded.SurfaceStyle, loaded.ListDensity)
+	}
+}
+
+func TestThemeProviderInterfaceAndExternalJSON(t *testing.T) {
+	// Built-in themes must include ColorOS 17 and fresh alternatives.
+	themes := ListThemes()
+	if len(themes) < 5 {
+		t.Fatalf("expected >= 5 built-in themes, got %d", len(themes))
+	}
+	for _, id := range []string{"coloros", "mint", "sky", "magpie", "daylight"} {
+		p := GetTheme(id)
+		if p.ID() != id {
+			t.Errorf("GetTheme(%q).ID() = %q", id, p.ID())
+		}
+		lt, dt := p.Resolve(false), p.Resolve(true)
+		if lt.Dark || !dt.Dark {
+			t.Errorf("theme %q Resolve(false/true) dark flags = %v/%v", id, lt.Dark, dt.Dark)
+		}
+		if lt.BuildUITheme().Accent != lt.Accent {
+			t.Errorf("theme %q BuildUITheme Accent mismatch", id)
+		}
+	}
+
+	// External JSON theme export & dynamic registration via open ThemeProvider interface.
+	dir := t.TempDir()
+	path, err := ExportThemeTemplate(dir)
+	if err != nil || !fileExists(path) {
+		t.Fatalf("ExportThemeTemplate failed: %v %q", err, path)
+	}
+	if n := LoadExternalThemes(dir); n < 1 {
+		t.Fatalf("LoadExternalThemes loaded %d, want >= 1", n)
+	}
+	ext := GetTheme("custom-fresh")
+	if ext.ID() != "custom-fresh" {
+		t.Fatalf("expected external theme 'custom-fresh', got %q", ext.ID())
+	}
+
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = dir
+	a.setColorTheme("mint")
+	if a.cfg.ColorTheme != "mint" || a.tokensSig.Peek().ID != "mint" {
+		t.Errorf("setColorTheme('mint') failed: cfg=%q tok=%q", a.cfg.ColorTheme, a.tokensSig.Peek().ID)
+	}
+	if got := loadConfig(dir).ColorTheme; got != "mint" {
+		t.Errorf("persisted color_theme = %q, want 'mint'", got)
+	}
+}
+
+func TestDetailStreamlinedDoubleClickAndMiddleEllipsis(t *testing.T) {
+	// 1. Middle-ellipsis preserves head and tail when overflowing and leaves short text intact.
+	longSpec := "1LE0003-2DB29-0AZ4-Z R011+B02+L80+N10+V4E+V4F+V6A+W12+X84+X1A+X4K"
+	disp, trunc := truncateMiddleToPx(longSpec, 190, 11.5, true)
+	if !trunc {
+		t.Fatalf("expected longSpec to truncate at 190px, got %q", disp)
+	}
+	if !strings.Contains(disp, "...") || !strings.HasPrefix(disp, "1LE0003") || !strings.HasSuffix(disp, "X4K") {
+		t.Errorf("truncateMiddleToPx(%q) = %q, want head + ... + tail", longSpec, disp)
+	}
+	shortDisp, shortTrunc := truncateMiddleToPx("793-5501", 190, 11.5, true)
+	if shortTrunc || shortDisp != "793-5501" {
+		t.Errorf("short spec should stay unchanged, got (%q, %v)", shortDisp, shortTrunc)
+	}
+
+	// 2. Detail panel removes redundant 复制料号/无手册 buttons, keeps 打开原表, and double-click copies part number.
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = t.TempDir()
+	a.loading = false
+	a.loadingSig.Set(false)
+	a.parts = []*Part{
+		{
+			ID: 1, BHSNo: "851089124", DescriptionCN: "三相电机", DescriptionEN: "Three-phase motor",
+			Spec: longSpec, Manufacturer: "Innomotics", Category: "motor",
+			OrderNo: "ORD-851089124", Unit: "PC", Dispo: "M4", Cert: "CE",
+			SourceFile: "Master E-list_Motor.xlsx", Status: "active",
+		},
+	}
+	a.allParts = a.parts
+	a.refreshResults(0)
+
+	tt := ui.NewTester(a.view, 1360, 860)
+	if tt.HasText("复制料号") || tt.HasText("无手册") {
+		t.Errorf("detail header should no longer show redundant 复制料号 or 无手册 buttons")
+	}
+	if !tt.HasText("打开原表") {
+		t.Errorf("detail header should retain 打开原表 action for Excel-backed parts")
+	}
+	if !tt.HasText("ORD-851089124") {
+		t.Errorf("detail 规格 section should display 订货号")
+	}
+	if tt.HasText("M4") || tt.HasText("单位") || tt.HasText("属性") {
+		t.Errorf("detail 规格 section should omit 单位/属性/认证")
+	}
+	if !tt.HasText("...") {
+		t.Errorf("long spec in detail header should use middle ellipsis '...'")
+	}
+
+	// Double-click the detail hero part number and assert clipboard receives BHSNo.
+	r, ok := tt.Find("零件号 851089124")
+	if !ok {
+		t.Fatalf("detail hero part number element not found")
+	}
+	tt.ClickCount(r.Center(), 2)
+	if got := tt.Clipboard(); got != "851089124" {
+		t.Errorf("double-click detail part number clipboard = %q, want %q", got, "851089124")
+	}
+
+	// Verify search box container and adjacent toolbar controls share identical Y and Height.
+	sr, sok := tt.Find("搜索框")
+	fr, fok := tt.Find("筛选")
+	ar, aok := tt.Find("+ 新增")
+	if !sok || !fok || !aok {
+		t.Fatalf("toolbar controls missing: search=%v filter=%v add=%v", sok, fok, aok)
+	}
+	if absF := func(x float32) float32 {
+		if x < 0 {
+			return -x
+		}
+		return x
+	}; absF(sr.H-fr.H) > 1 || absF(sr.H-ar.H) > 1 || absF(sr.Y-fr.Y) > 1 || absF(sr.Y-ar.Y) > 1 {
+		t.Errorf("toolbar height/y mismatch: search=%+v filter=%+v add=%+v", sr, fr, ar)
+	}
+}
+
+func TestEplanHeadingDictSplitTechAndHarmonyTheme(t *testing.T) {
+	// 1. Default embedded heading dictionary works without any user file.
+	tmp := t.TempDir()
+	initHeadingDict(tmp)
+	defN, custN := globalHeadingDict.Counts()
+	if defN < 1000 || custN != 0 {
+		t.Fatalf("expected >= 1000 default headings and 0 custom, got def=%d cust=%d", defN, custN)
+	}
+	if got := globalHeadingDict.FormatBilingual("Circuit breaker"); !strings.Contains(got, "断路器") {
+		t.Errorf("default heading lookup for 'Circuit breaker' = %q, want 断路器", got)
+	}
+	if got := globalHeadingDict.FormatBilingual("电缆"); !strings.Contains(strings.ToLower(got), "cable") {
+		t.Errorf("reverse heading lookup for '电缆' = %q, want Cable", got)
+	}
+
+	// 2. User custom override takes precedence over default index.
+	if added, err := globalHeadingDict.MergeUserPairs(tmp, map[string]string{"Circuit breaker": "微型断路器"}); err != nil || added != 1 {
+		t.Fatalf("MergeUserPairs failed: added=%d err=%v", added, err)
+	}
+	if got := globalHeadingDict.FormatBilingual("Circuit breaker"); got != "Circuit breaker · 微型断路器" {
+		t.Errorf("custom override failed: got %q", got)
+	}
+	// Reset back to clean defaults for subsequent tests.
+	globalHeadingDict.LoadUserFile(t.TempDir())
+
+	// 3. Comma-split technical parameter helper & persistence.
+	split := splitCommaParams("5-5.2mm, White, Plain")
+	if len(split) != 3 || split[0] != "5-5.2mm" || split[1] != "White" || split[2] != "Plain" {
+		t.Errorf("splitCommaParams = %#v", split)
+	}
+	cfg := defaultConfig()
+	cfg.SplitTechParams = true
+	if err := saveConfig(tmp, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !loadConfig(tmp).SplitTechParams {
+		t.Errorf("SplitTechParams did not persist")
+	}
+
+	// 4. Liquid Glass (ColorOS 17) & HarmonyOS Light Field themes via open ThemeProvider interface.
+	if len(ListThemes()) < 6 {
+		t.Fatalf("expected >= 6 built-in themes, got %d", len(ListThemes()))
+	}
+	co := GetTheme("coloros").Resolve(false)
+	if co.GlassMode != GlassLiquid || !co.GlassOnPanes || co.LightOrbCount == 0 {
+		t.Errorf("coloros should enable GlassLiquid + GlassOnPanes + LightOrbs: %+v", co)
+	}
+	hm := GetTheme("harmony").Resolve(false)
+	if hm.GlassMode != GlassLightField || !hm.GlassOnPanes || hm.LightOrbCount == 0 {
+		t.Errorf("harmony should enable GlassLightField + GlassOnPanes + LightOrbs: %+v", hm)
 	}
 }

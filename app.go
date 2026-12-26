@@ -67,12 +67,15 @@ type app struct {
 	loadingSig, sortDescSig, inspectorSig, detailPinnedSig   *ui.Signal[bool]
 	lightThemeSig, formOpenSig, settingsOpenSig, syncOpenSig *ui.Signal[bool]
 	syncRunningSig, syncDryRunSig, fileListOpenSig           *ui.Signal[bool]
-	fileListSyncingSig                                       *ui.Signal[bool]
+	fileListSyncingSig, surfaceFrostSig, compactModeSig      *ui.Signal[bool]
+	wbPopOpenSig, sheetPopOpenSig, splitTechSig              *ui.Signal[bool]
 	loadErrSig, sheetChoiceSig, querySig, sortLabelSig       *ui.Signal[string]
 	trayStatusSig, syncErrSig, fileListStatusSig             *ui.Signal[string]
+	wbFilterSig, sheetFilterSig, colorThemeSig               *ui.Signal[string]
 	workbookSelSig, sheetSelSig, filterVerSig, themeModeSig  *ui.Signal[int]
+	surfaceModeSig, densityModeSig, themesVerSig             *ui.Signal[int]
 	pdfVerSig, fileListCountSig, fileListDirCntSig           *ui.Signal[int]
-	searchVerSig, extCountSig, extHitCntSig                  *ui.Signal[int]
+	searchVerSig, extCountSig, extHitCntSig, headingVerSig   *ui.Signal[int]
 	selectedIDSig                                            *ui.Signal[int64]
 	fontScaleSig                                             *ui.Signal[float64]
 	summarySig                                               *ui.Signal[Summary]
@@ -82,6 +85,8 @@ type app struct {
 	syncResultSig                                            *ui.Signal[*SyncResult]
 	fileListRowsSig                                          *ui.Signal[[]fileRow]
 	colWidthsSig                                             *ui.Signal[[7]float32]
+	compactWidthsSig                                         *ui.Signal[[5]float32]
+	tokensSig                                                *ui.Signal[ThemeTokens]
 
 	searchEl     ui.Element
 	detailScroll *ui.ScrollState
@@ -99,8 +104,6 @@ var (
 		"SAP 风险预警 (原表有效但 SAP 停用/淘汰)",
 		"SAP 有后续替代料",
 		"EPLAN 常用件 (Common)",
-		"EPLAN 有原理图/布局宏",
-		"EPLAN 有外形尺寸",
 	}
 	statusLabels  = map[string]string{"active": "有效", "inactive": "停用", "obsolete": "历史"}
 	categoryNames = map[string]string{
@@ -190,6 +193,15 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 	if cfg.DatasheetOnly {
 		ft = 1
 	}
+	frost := cfg.SurfaceStyle != "clean"
+	compact := cfg.ListDensity != "comfort"
+	surfaceIdx, densityIdx := 0, 0
+	if !frost {
+		surfaceIdx = 1
+	}
+	if !compact {
+		densityIdx = 1
+	}
 	a := &app{
 		exeDir: exeDir, cfg: cfg, pdfScanner: NewPDFScanner(exeDir, cfg.DatasheetPaths),
 		dbPath: dbPath, loading: true, workbookSel: -1, sheetSel: -1, resultSel: -1,
@@ -212,9 +224,18 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 		fileListOpenSig: ui.NewSignal(false), fileListStatusSig: ui.NewSignal(""), fileListSyncingSig: ui.NewSignal(false),
 		fileListRowsSig: ui.NewSignalFunc[[]fileRow](nil, nil), fileListCountSig: ui.NewSignal(0),
 		fileListDirCntSig: ui.NewSignal(0), searchVerSig: ui.NewSignal(0),
-		extCountSig: ui.NewSignal(0), extHitCntSig: ui.NewSignal(0),
-		colWidthsSig: ui.NewSignal([7]float32{88, 220, 175, 96, 102, 36, 52}),
-		detailScroll: ui.NewScrollState(),
+		extCountSig: ui.NewSignal(0), extHitCntSig: ui.NewSignal(0), headingVerSig: ui.NewSignal(0),
+		surfaceFrostSig: ui.NewSignal(frost), compactModeSig: ui.NewSignal(compact),
+		surfaceModeSig: ui.NewSignal(surfaceIdx), densityModeSig: ui.NewSignal(densityIdx),
+		wbPopOpenSig: ui.NewSignal(false), wbFilterSig: ui.NewSignal(""),
+		sheetPopOpenSig: ui.NewSignal(false), sheetFilterSig: ui.NewSignal(""),
+		splitTechSig:     ui.NewSignal(cfg.SplitTechParams),
+		colorThemeSig:    ui.NewSignal(GetTheme(cfg.ColorTheme).ID()),
+		themesVerSig:     ui.NewSignal(0),
+		tokensSig:        ui.NewSignal(GetTheme(cfg.ColorTheme).Resolve(false)),
+		colWidthsSig:     ui.NewSignal([7]float32{88, 220, 175, 96, 102, 36, 52}),
+		compactWidthsSig: ui.NewSignal([5]float32{92, 280, 160, 96, 86}),
+		detailScroll:     ui.NewScrollState(),
 	}
 	a.trayStatusSig.Set(a.trayStatusLine())
 	return a
@@ -1013,14 +1034,6 @@ func (a *app) refreshResults(keepID int64) {
 			if p.Enrich == nil || !strings.EqualFold(p.Enrich.EplanGroup, "common") {
 				return false
 			}
-		case 4:
-			if p.Enrich == nil || !p.Enrich.HasMacro() {
-				return false
-			}
-		case 5:
-			if p.Enrich == nil || !p.Enrich.HasDims() {
-				return false
-			}
 		}
 		return true
 	}
@@ -1249,23 +1262,101 @@ func compareParts(mode SortMode, x, y *Part) int {
 	return strings.Compare(x.BHSNo, y.BHSNo)
 }
 
-func visualTextPx(s string, fontSize float32) float32 {
-	var units float32
-	for _, r := range s {
-		switch {
-		case r >= 0x2E80:
-			units += 1.0
-		case r >= 'A' && r <= 'Z':
-			units += 0.60
-		case r >= '0' && r <= '9':
-			units += 0.54
-		case r == ' ' || r == '.' || r == '-' || r == '/' || r == ',' || r == 'i' || r == 'l' || r == 'I':
-			units += 0.34
-		default:
-			units += 0.52
+func runeVisualPx(r rune, fontSize float32, mono bool) float32 {
+	if r >= 0x2E80 {
+		if mono {
+			return 1.04 * fontSize
 		}
+		return 1.02 * fontSize
 	}
-	return units * fontSize
+	if mono {
+		return 0.62 * fontSize
+	}
+	switch {
+	case r >= 'A' && r <= 'Z':
+		return 0.72 * fontSize
+	case r >= '0' && r <= '9':
+		return 0.63 * fontSize
+	case r == ' ' || r == '.' || r == '-' || r == '/' || r == ',' || r == 'i' || r == 'l' || r == 'I':
+		return 0.36 * fontSize
+	default:
+		return 0.58 * fontSize
+	}
+}
+
+func visualTextPx(s string, fontSize float32) float32 {
+	var total float32
+	for _, r := range s {
+		total += runeVisualPx(r, fontSize, false)
+	}
+	return total
+}
+
+// truncateMiddleToPx shortens text by replacing its middle with "..." while keeping
+// both its leading prefix and trailing suffix intact whenever visual width exceeds maxPx.
+func truncateMiddleToPx(text string, maxPx, fontSize float32, mono bool) (string, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" || maxPx <= 0 {
+		return text, false
+	}
+	runes := []rune(text)
+	widths := make([]float32, len(runes))
+	var total float32
+	for i, r := range runes {
+		w := runeVisualPx(r, fontSize, mono)
+		widths[i] = w
+		total += w
+	}
+	if total <= maxPx || len(runes) <= 5 {
+		return text, false
+	}
+	ellipsisW := runeVisualPx('.', fontSize, mono) * 3
+	budget := maxPx - ellipsisW
+	if budget <= fontSize*2 {
+		return text, false
+	}
+	headBudget := budget * 0.53
+	tailBudget := budget - headBudget
+
+	var headW float32
+	hi := 0
+	for hi < len(runes) && headW+widths[hi] <= headBudget {
+		headW += widths[hi]
+		hi++
+	}
+	var tailW float32
+	ti := len(runes)
+	for ti > hi && tailW+widths[ti-1] <= tailBudget {
+		tailW += widths[ti-1]
+		ti--
+	}
+	// Distribute any leftover budget cleanly to head/tail without overlap.
+	rem := budget - headW - tailW
+	for hi < ti && widths[hi] <= rem {
+		headW += widths[hi]
+		rem -= widths[hi]
+		hi++
+	}
+	for ti > hi && widths[ti-1] <= rem {
+		tailW += widths[ti-1]
+		rem -= widths[ti-1]
+		ti--
+	}
+	if hi >= ti {
+		return text, false
+	}
+	if hi < 2 {
+		hi = min(2, len(runes)-2)
+	}
+	if ti > len(runes)-2 {
+		ti = max(hi+1, len(runes)-2)
+	}
+	head := strings.TrimRight(string(runes[:hi]), " ")
+	tail := strings.TrimLeft(string(runes[ti:]), " ")
+	if head == "" || tail == "" {
+		return text, false
+	}
+	return head + "..." + tail, true
 }
 
 func percentileF(vals []float32, p float32, fallback float32) float32 {
@@ -1375,11 +1466,157 @@ func computeColumnWidths(availW float32, parts []*Part) [7]float32 {
 	return [7]float32{w[0], w[1], w[2], w[3], w[4], pdfW, statusW}
 }
 
+// computeCompactWidths calculates aligned single-row column widths so the center dot
+// between Spec (right-aligned) and Manufacturer (left-aligned) sits on a fixed vertical spine.
+// Returned slots: [0]=BHS, [1]=Name, [2]=Spec, [3]=Manufacturer, [4]=Actions (copy + PDF).
+func computeCompactWidths(availW float32, parts []*Part) [5]float32 {
+	const (
+		padH float32 = 36 // 18px left + 18px right (Margin 8 + Padding 10)
+		dotW float32 = 12 // center dot spine
+		actW float32 = 86 // copy icon + PDF pill
+		gaps float32 = 34 // 10 + 10 + 2 + 2 + 10
+	)
+	minW := [4]float32{88, 160, 108, 68}
+	maxIdeal := [4]float32{106, 420, 210, 124}
+	fallbacks := [4]float32{92, 280, 154, 92}
+
+	n := min(len(parts), 300)
+	var ideal [4]float32
+	if n > 0 {
+		var cols [4][]float32
+		for c := range cols {
+			cols[c] = make([]float32, 0, n)
+		}
+		step := max(len(parts)/n, 1)
+		for i := 0; i < len(parts) && len(cols[0]) < n; i += step {
+			p := parts[i]
+			cols[0] = append(cols[0], visualTextPx(valueOr(p.BHSNo, "未编号"), 12)+10)
+			cols[1] = append(cols[1], visualTextPx(p.Name(), 12.5)+18)
+			cols[2] = append(cols[2], visualTextPx(p.Spec, 11.5)+10)
+			cols[3] = append(cols[3], visualTextPx(p.Manufacturer, 11.5)+8)
+		}
+		for c := range cols {
+			slices.Sort(cols[c])
+			p90 := percentileF(cols[c], 0.90, fallbacks[c])
+			ideal[c] = min(max(p90, minW[c]), maxIdeal[c])
+		}
+	} else {
+		ideal = fallbacks
+	}
+
+	budget := availW - (padH + dotW + actW + gaps)
+	var sumMin, sumIdeal float32
+	for c := range 4 {
+		sumMin += minW[c]
+		sumIdeal += ideal[c]
+	}
+
+	var w [4]float32
+	switch {
+	case budget <= sumMin:
+		w = minW
+	case budget < sumIdeal:
+		extra := budget - sumMin
+		prio := [4]float32{0.8, 1.5, 1.15, 0.85}
+		var total float32
+		var dem [4]float32
+		for c := range 4 {
+			dem[c] = max(ideal[c]-minW[c], 0) * prio[c]
+			total += dem[c]
+		}
+		for c := range 4 {
+			w[c] = minW[c]
+			if total > 0 {
+				w[c] += extra * (dem[c] / total)
+			}
+		}
+	default:
+		w = ideal
+		rem := budget - sumIdeal
+		// Give 62% of surplus to Name, 28% to Spec (expanding leftward from dot), 10% to Brand (rightward from dot).
+		w[1] += rem * 0.62
+		w[2] += min(rem*0.28, 90)
+		w[3] += min(rem*0.10, 48)
+		used := rem*0.62 + min(rem*0.28, 90) + min(rem*0.10, 48)
+		if left := rem - used; left > 0 {
+			w[1] += left
+		}
+	}
+	return [5]float32{w[0], w[1], w[2], w[3], actW}
+}
+
+func (a *app) setSurfaceStyle(style string) {
+	if style != "clean" {
+		style = "frost"
+	}
+	a.cfg.SurfaceStyle = style
+	frost := style == "frost"
+	a.surfaceFrostSig.Set(frost)
+	if frost {
+		a.surfaceModeSig.Set(0)
+	} else {
+		a.surfaceModeSig.Set(1)
+	}
+	a.applyWindowVibrancy()
+	_ = saveConfig(a.exeDir, a.cfg)
+}
+
+func (a *app) setListDensity(density string) {
+	if density != "comfort" {
+		density = "compact"
+	}
+	a.cfg.ListDensity = density
+	compact := density == "compact"
+	a.compactModeSig.Set(compact)
+	if compact {
+		a.densityModeSig.Set(0)
+	} else {
+		a.densityModeSig.Set(1)
+	}
+	_ = saveConfig(a.exeDir, a.cfg)
+}
+
+func (a *app) applyWindowVibrancy() {
+	if a.win == nil {
+		return
+	}
+	tk := a.tokensSig.Peek()
+	if a.cfg.SurfaceStyle != "clean" {
+		v := tk.Vibrancy
+		if v == mygo.VibrancyNone {
+			v = mygo.VibrancyMica
+		}
+		a.win.SetVibrancy(v)
+	} else {
+		a.win.SetVibrancy(mygo.VibrancyNone)
+	}
+}
+
+func (a *app) tk() ThemeTokens { return a.tokensSig.Get() }
+
+func (a *app) setColorTheme(id string) {
+	prov := GetTheme(id)
+	a.cfg.ColorTheme = prov.ID()
+	a.colorThemeSig.Set(prov.ID())
+	a.applyTheme()
+	_ = saveConfig(a.exeDir, a.cfg)
+}
+
+func (a *app) reloadExternalThemes() {
+	n := LoadExternalThemes(a.exeDir)
+	a.themesVerSig.Set(a.themesVerSig.Peek() + 1)
+	a.applyTheme()
+	a.toast(fmt.Sprintf("已重新加载主题（外部 %d 套）", n))
+}
+
 func (a *app) setSort(label string) {
 	a.sortLabel, a.cfg.SortMode, a.cfg.SortDesc = label, sortModeFromLabel(label), a.sortDesc
 	a.sortLabelSig.Set(label)
 	_ = saveConfig(a.exeDir, a.cfg)
 	a.refreshResults(0)
+	if a.resultListEl != nil && len(a.results) > 0 {
+		a.resultListEl.ScrollTo(0, s.Start)
+	}
 }
 
 func (a *app) setSortDesc(desc bool) {
@@ -1387,6 +1624,23 @@ func (a *app) setSortDesc(desc bool) {
 	a.sortDescSig.Set(desc)
 	_ = saveConfig(a.exeDir, a.cfg)
 	a.refreshResults(0)
+	if a.resultListEl != nil && len(a.results) > 0 {
+		a.resultListEl.ScrollTo(0, s.Start)
+	}
+}
+
+func (a *app) toggleSortByMode(mode SortMode) {
+	lbl := sortModeLabel(mode)
+	if lbl == "" {
+		return
+	}
+	if sortModeFromLabel(a.sortLabel) == mode {
+		a.setSortDesc(!a.sortDesc)
+		return
+	}
+	a.sortDesc = mode == SortBHS || mode == SortUpdated
+	a.sortDescSig.Set(a.sortDesc)
+	a.setSort(lbl)
 }
 
 func (a *app) clearFilters() {
@@ -1402,6 +1656,10 @@ func (a *app) selectWorkbook(idx int) {
 	a.sheetSelSig.Set(-1)
 	a.syncSheetChoices()
 	a.refreshResults(0)
+	if a.resultListEl != nil && len(a.results) > 0 {
+		a.resultListEl.ScrollTo(0, s.Start)
+	}
+	a.detailScroll.ScrollTo(0, 0)
 }
 
 func (a *app) syncSheetChoices() {
@@ -1627,17 +1885,18 @@ func (a *app) applyTheme() {
 			a.systemDark = desktopIsDark()
 			a.lightTheme = !a.systemDark
 		} else {
-			a.lightTheme = false
+			a.lightTheme = true
 		}
 	}
+	prov := GetTheme(a.cfg.ColorTheme)
+	tok := prov.Resolve(!a.lightTheme)
 	a.lightThemeSig.Set(a.lightTheme)
 	a.themeModeSig.Set(themeModeIndex(a.cfg.Theme))
+	a.colorThemeSig.Set(prov.ID())
+	a.tokensSig.Set(tok)
+	a.applyWindowVibrancy()
 	if a.uiCtx != nil {
-		if a.lightTheme {
-			a.uiCtx.SetTheme(themeLight)
-		} else {
-			a.uiCtx.SetTheme(themeDark)
-		}
+		a.uiCtx.SetTheme(tok.BuildUITheme())
 	}
 }
 
@@ -1909,7 +2168,9 @@ func (a *app) setupTray() {
 	a.tray, a.trayReady = tray, true
 	a.trayStatusSig.Set(a.trayStatusLine())
 	tray.OnClick(a.showFromTray)
-	tray.OnRightClick(func() { tray.SetMenu(a.buildTrayMenu()); mygo.RunOnMain(func() { tray.PopUpMenu() }) })
+	// Refresh dynamic menu items just before the OS opens the tray menu; do NOT call
+	// PopUpMenu() here because Windows already opens the attached Menu on right-click.
+	tray.OnMenuWillOpen(func() { tray.SetMenu(a.buildTrayMenu()) })
 }
 
 func (a *app) refreshTray() {
@@ -1956,7 +2217,11 @@ func (a *app) buildTrayMenu() *mygo.Menu {
 		}},
 		mygo.Separator(),
 		{ID: "quit", Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if a.quitting {
+				return
+			}
 			a.quitting = true
+			a.stopAutoSync()
 			if a.store != nil {
 				_ = a.store.Close()
 				a.store = nil

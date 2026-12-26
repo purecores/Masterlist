@@ -400,9 +400,10 @@ func enrichmentSearchText(e *PartEnrichment) string {
 	if e == nil {
 		return ""
 	}
+	headingAlt := globalHeadingDict.Counterpart(e.EplanDesc1)
 	return strings.ToLower(strings.Join([]string{
 		e.EplanGroup, e.EplanMfr, e.EplanType, e.EplanOrder,
-		e.EplanDesc1, e.EplanDesc2, e.EplanDesc3, e.EplanTech,
+		e.EplanDesc1, headingAlt, e.EplanDesc2, e.EplanDesc3, e.EplanTech,
 		e.SAPDesc, e.SAPOldNo, e.SAPFollowUp, e.SAPStatus, e.SAPDims, e.SAPMfr,
 	}, " "))
 }

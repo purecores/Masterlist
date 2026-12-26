@@ -60,7 +60,7 @@ func (e *PartEnrichment) HasEplan() bool {
 		return false
 	}
 	return e.EplanGroup != "" || e.EplanDesc1 != "" || e.EplanType != "" || e.EplanOrder != "" ||
-		e.EplanTech != "" || e.EplanSMacro != "" || e.EplanGMacro != "" || e.EplanImage != "" || e.HasDims()
+		e.EplanTech != "" || e.EplanDesc2 != "" || e.EplanDesc3 != ""
 }
 
 func (e *PartEnrichment) HasSAP() bool {
@@ -71,38 +71,150 @@ func (e *PartEnrichment) HasSAP() bool {
 		e.SAPOldNo != "" || e.SAPFollowUp != "" || e.SAPProcType != "" || e.SAPDims != ""
 }
 
-func (e *PartEnrichment) HasDims() bool {
-	return e != nil && (e.EplanWidth > 0 || e.EplanHeight > 0 || e.EplanDepth > 0)
-}
-
-func (e *PartEnrichment) HasMacro() bool {
-	return e != nil && (e.EplanSMacro != "" || e.EplanGMacro != "")
-}
-
-func (e *PartEnrichment) DimsText() string {
-	if !e.HasDims() {
+// EplanHeading returns EPLAN column I (Part: Designation 1), which is the part's
+// heading / category name in English (or Chinese in localized exports).
+func (e *PartEnrichment) EplanHeading() string {
+	if e == nil {
 		return ""
 	}
-	fmtNum := func(v float64) string {
-		if v == float64(int64(v)) {
-			return strconv.FormatInt(int64(v), 10)
-		}
-		return strconv.FormatFloat(v, 'f', -1, 64)
-	}
-	return fmt.Sprintf("%s × %s × %s mm (宽×高×深)", fmtNum(e.EplanWidth), fmtNum(e.EplanHeight), fmtNum(e.EplanDepth))
+	return strings.TrimSpace(e.EplanDesc1)
 }
 
-func (e *PartEnrichment) FullEplanDesc() string {
+// EplanAllTech returns all EPLAN technical parameters from column K (Designation 2),
+// column L (Designation 3), and column J (key Technical characteristics) without duplication.
+func (e *PartEnrichment) EplanAllTech() string {
 	if e == nil {
 		return ""
 	}
 	var parts []string
-	for _, s := range []string{e.EplanDesc1, e.EplanDesc2, e.EplanDesc3} {
-		if s = strings.TrimSpace(s); s != "" && !slices.Contains(parts, s) {
-			parts = append(parts, s)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		vl := strings.ToLower(v)
+		for _, cur := range parts {
+			if strings.Contains(strings.ToLower(cur), vl) {
+				return
+			}
+		}
+		parts = append(parts, v)
+	}
+	add(e.EplanDesc2)
+	add(e.EplanDesc3)
+	// Include column J (primary key parameter) if it isn't already covered by K/L.
+	if j := strings.TrimSpace(e.EplanTech); j != "" {
+		jl := strings.ToLower(j)
+		covered := false
+		for _, cur := range parts {
+			if strings.Contains(strings.ToLower(cur), jl) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			if len(parts) == 0 {
+				parts = append(parts, j)
+			} else {
+				parts = append([]string{j}, parts...)
+			}
 		}
 	}
-	return strings.Join(parts, " · ")
+	return strings.Join(parts, ", ")
+}
+
+// FullEplanDesc returns the heading (column I) for English display compatibility.
+func (e *PartEnrichment) FullEplanDesc() string {
+	return e.EplanHeading()
+}
+
+// SAPCleanDesc strips the SAP Size/dimensions spec (column K) from SAP Material Description
+// (column C) so the description only shows the material category without duplicating specs.
+// Handles both exact suffix/substring matches and SAP's 40-char MAKTX truncation overlap.
+func (e *PartEnrichment) SAPCleanDesc() string {
+	if e == nil {
+		return ""
+	}
+	return sapCleanDesc(e.SAPDesc, e.SAPDims)
+}
+
+func sapCleanDesc(desc, dims string) string {
+	desc = strings.TrimSpace(desc)
+	dims = strings.TrimSpace(dims)
+	if desc == "" || dims == "" {
+		return desc
+	}
+	dl, kl := strings.ToLower(desc), strings.ToLower(dims)
+	if dl == kl {
+		return ""
+	}
+	// 1. Exact suffix match (most common: "CABLE 3X35+3G6 MM2" minus "3X35+3G6 MM2").
+	if strings.HasSuffix(dl, kl) {
+		return strings.TrimRight(desc[:len(desc)-len(dims)], " ,;-/:·")
+	}
+	// 2. Exact embedded substring match.
+	if idx := strings.Index(dl, kl); idx >= 0 {
+		left := strings.TrimRight(desc[:idx], " ,;-/:·")
+		right := strings.TrimLeft(desc[idx+len(dims):], " ,;-/:·")
+		switch {
+		case left == "":
+			return right
+		case right == "":
+			return left
+		default:
+			return left + " " + right
+		}
+	}
+	// 3. SAP 40-char truncation overlap (e.g. "SOFTWARE WINCC PACKAGE V7.5 128 VAR. ASI"
+	//    ending with a prefix of "WINCC PACKAGE V7.5 128 VAR. ASIA").
+	maxCheck := min(len(dl), len(kl))
+	for n := maxCheck; n >= 6; n-- {
+		if strings.HasSuffix(dl, kl[:n]) {
+			cut := len(desc) - n
+			if cut == 0 || desc[cut-1] == ' ' || desc[cut-1] == ',' || desc[cut-1] == '-' || desc[cut-1] == '/' {
+				return strings.TrimRight(desc[:cut], " ,;-/:·")
+			}
+		}
+	}
+	return desc
+}
+
+func sapStatusShortLabel(code string) string {
+	return strings.TrimSpace(code)
+}
+
+func sapSpareShortLabel(flag string) string {
+	switch strings.ToUpper(strings.TrimSpace(flag)) {
+	case "A":
+		return "A · 关键"
+	case "B":
+		return "B · 常用"
+	case "C":
+		return "C · 一般"
+	case "V":
+		return "V · 易损"
+	case "X":
+		return "X · 备件"
+	case "0":
+		return "0 · 非备件"
+	case "":
+		return ""
+	default:
+		return flag
+	}
+}
+
+func sapProcShortLabel(proc string) string {
+	switch strings.ToUpper(strings.TrimSpace(proc)) {
+	case "F":
+		return "F · 外购"
+	case "E":
+		return "E · 自制"
+	case "":
+		return ""
+	default:
+		return proc
+	}
 }
 
 func (e *PartEnrichment) SAPPriceText() string {
@@ -315,10 +427,10 @@ func applyEnrichment(p *Part, e *PartEnrichment) {
 		p.Manufacturer = valueOr(e.EplanMfr, e.SAPMfr)
 	}
 	if strings.TrimSpace(p.Spec) == "" {
-		p.Spec = valueOr(e.EplanType, valueOr(e.EplanTech, e.SAPDims))
+		p.Spec = valueOr(e.EplanType, valueOr(e.EplanAllTech(), e.SAPDims))
 	}
 	if strings.TrimSpace(p.DescriptionEN) == "" {
-		p.DescriptionEN = valueOr(e.FullEplanDesc(), e.SAPDesc)
+		p.DescriptionEN = valueOr(e.EplanHeading(), e.SAPCleanDesc())
 	}
 	if strings.TrimSpace(p.AlternateNo) == "" && e.SAPOldNo != "" {
 		p.AlternateNo = e.SAPOldNo
@@ -367,8 +479,8 @@ func buildExtendedParts(masterParts []*Part, enrichments map[string]*PartEnrichm
 		p := &Part{
 			ID:            -int64(i + 1),
 			BHSNo:         e.BHSNo,
-			DescriptionEN: valueOr(e.FullEplanDesc(), e.SAPDesc),
-			Spec:          valueOr(e.EplanType, valueOr(e.EplanTech, e.SAPDims)),
+			DescriptionEN: valueOr(e.EplanHeading(), e.SAPCleanDesc()),
+			Spec:          valueOr(e.EplanType, valueOr(e.EplanAllTech(), e.SAPDims)),
 			Manufacturer:  valueOr(e.EplanMfr, e.SAPMfr),
 			OrderNo:       e.EplanOrder,
 			Category:      "EPLAN / SAP 扩展库",
@@ -447,40 +559,29 @@ func parseEplanWorkbook(path string) (map[string]*PartEnrichment, error) {
 	colIdx := map[string]int{}
 	for i, h := range hdr {
 		n := normalizeHeaderName(h)
-		switch n {
-		case "partnumber":
+		switch {
+		case n == "partnumber":
 			colIdx["bhs"] = i
-		case "groupnumber":
+		case n == "groupnumber":
 			colIdx["grp"] = i
-		case "productgrouping":
+		case n == "productgrouping":
 			colIdx["prod"] = i
-		case "manufacturer":
+		case n == "manufacturer":
 			colIdx["mfr"] = i
-		case "typenumber":
+		case n == "typenumber":
 			colIdx["type"] = i
-		case "ordernumber":
+		case n == "ordernumber":
 			colIdx["order"] = i
-		case "part:designation1enus":
+		case strings.HasPrefix(n, "part:designation1"):
 			colIdx["d1"] = i
-		case "part:designation2enus":
+		case strings.HasPrefix(n, "part:designation2"):
 			colIdx["d2"] = i
-		case "part:designation3enus":
+		case strings.HasPrefix(n, "part:designation3"):
 			colIdx["d3"] = i
-		case "technicalcharacteristics":
+		case n == "technicalcharacteristics":
 			colIdx["tech"] = i
-		case "imagefile":
-			colIdx["img"] = i
-		case "schematicmacro":
-			colIdx["smac"] = i
-		case "graphicalmacro":
-			colIdx["gmac"] = i
-		case "width":
-			colIdx["w"] = i
-		case "height":
-			colIdx["h"] = i
-		case "depth":
-			colIdx["d"] = i
 		}
+		// Explicitly ignore Image file, Schematic macro, Graphical macro, Width, Height, Depth.
 	}
 	bhsCol, ok := colIdx["bhs"]
 	if !ok {
@@ -514,12 +615,6 @@ func parseEplanWorkbook(path string) (map[string]*PartEnrichment, error) {
 			EplanDesc2:   cell(row, "d2"),
 			EplanDesc3:   cell(row, "d3"),
 			EplanTech:    cell(row, "tech"),
-			EplanImage:   cell(row, "img"),
-			EplanSMacro:  cell(row, "smac"),
-			EplanGMacro:  cell(row, "gmac"),
-			EplanWidth:   parseFloatCell(cell(row, "w")),
-			EplanHeight:  parseFloatCell(cell(row, "h")),
-			EplanDepth:   parseFloatCell(cell(row, "d")),
 		}
 	}
 	return out, nil
@@ -670,17 +765,30 @@ func syncEnrichmentWorkbooks(ctx context.Context, store *Store, exeDir, eplanCfg
 			stats.Errors = append(stats.Errors, "读取 EPLAN 表失败: "+err.Error())
 		} else {
 			stats.EplanRows = len(epMap)
+			learnedHeadings := map[string]string{}
 			for bhs, e := range epMap {
 				cur := merged[bhs]
 				if cur == nil {
 					merged[bhs] = e
 					continue
 				}
+				// Auto-learn EN <-> ZH heading pairs when syncing opposite-language EPLAN exports.
+				oldH, newH := strings.TrimSpace(cur.EplanDesc1), strings.TrimSpace(e.EplanDesc1)
+				if oldH != "" && newH != "" && hasCJK(oldH) != hasCJK(newH) {
+					if hasCJK(newH) {
+						learnedHeadings[oldH] = newH
+					} else {
+						learnedHeadings[newH] = oldH
+					}
+				}
 				cur.EplanGroup, cur.EplanProduct, cur.EplanMfr = e.EplanGroup, e.EplanProduct, e.EplanMfr
 				cur.EplanType, cur.EplanOrder = e.EplanType, e.EplanOrder
 				cur.EplanDesc1, cur.EplanDesc2, cur.EplanDesc3, cur.EplanTech = e.EplanDesc1, e.EplanDesc2, e.EplanDesc3, e.EplanTech
 				cur.EplanImage, cur.EplanSMacro, cur.EplanGMacro = e.EplanImage, e.EplanSMacro, e.EplanGMacro
 				cur.EplanWidth, cur.EplanHeight, cur.EplanDepth = e.EplanWidth, e.EplanHeight, e.EplanDepth
+			}
+			if !dryRun && len(learnedHeadings) > 0 {
+				_, _ = globalHeadingDict.MergeUserPairs(exeDir, learnedHeadings)
 			}
 		}
 	}

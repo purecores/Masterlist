@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -24,6 +25,12 @@ var seedDatabase []byte
 
 //go:embed assets/mygo-sqlite3.dll
 var embeddedSQLiteDLL []byte
+
+//go:embed assets/fonts/*.ttf
+var embeddedFonts embed.FS
+
+//go:embed assets/eplan_headings.json
+var embeddedEplanHeadings []byte
 
 //go:embed icons/*.svg
 var iconFiles embed.FS
@@ -44,8 +51,13 @@ func init() {
 	}
 	appIconBitmap, _ = ui.DecodeBitmap(appIconBytes)
 	if img, err := png.Decode(bytes.NewReader(appIconBytes)); err == nil {
-		dst := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-		draw.CatmullRom.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
+		// Slightly trim outer safe margin for the tiny Windows notification tray so the
+		// icon reads at full QQ-like visual weight at 16px/24px/32px across 100%-200% DPI.
+		b := img.Bounds()
+		trim := min(b.Dx(), b.Dy()) * 4 / 100
+		srcRect := image.Rect(b.Min.X+trim, b.Min.Y+trim, b.Max.X-trim, b.Max.Y-trim)
+		dst := image.NewNRGBA(image.Rect(0, 0, 48, 48))
+		draw.CatmullRom.Scale(dst, dst.Bounds(), img, srcRect, draw.Over, nil)
 		var buf bytes.Buffer
 		if png.Encode(&buf, dst) == nil {
 			trayIconBytes = buf.Bytes()
@@ -71,6 +83,49 @@ func icon(name string) *ui.SVG {
 	return svg
 }
 
+func registerAppFonts(exeDir string) {
+	if entries, err := embeddedFonts.ReadDir("assets/fonts"); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			low := strings.ToLower(e.Name())
+			family := ""
+			switch {
+			case strings.Contains(low, "inter"):
+				family = "Inter"
+			case strings.Contains(low, "maplemono"):
+				family = "Maple Mono"
+			default:
+				continue
+			}
+			if data, err := embeddedFonts.ReadFile("assets/fonts/" + e.Name()); err == nil && len(data) > 0 {
+				_ = ui.RegisterFont(data, family)
+			}
+		}
+	}
+	// Optionally load custom fonts placed in <exeDir>/fonts/ (only register multi-weight
+	// or variable fonts so a single regular-only face never flattens heading weights).
+	dir := filepath.Join(exeDir, "fonts")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		low := strings.ToLower(name)
+		if !strings.HasSuffix(low, ".ttf") && !strings.HasSuffix(low, ".otf") {
+			continue
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil && len(data) > 0 {
+			_ = ui.RegisterFont(data, "")
+		}
+	}
+}
+
 func main() {
 	dbFlag := flag.String("db", "", "existing SQLite database to open")
 	queryFlag := flag.String("query", "", "initial search query")
@@ -81,6 +136,9 @@ func main() {
 	flag.Parse()
 
 	exeDir := executableDir()
+	registerAppFonts(exeDir)
+	initHeadingDict(exeDir)
+	LoadExternalThemes(exeDir)
 	mygo.App.SetPath(mygo.PathUserData, exeDir)
 	dllPath := filepath.Join(exeDir, "mygo-sqlite3.dll")
 	if fi, err := os.Stat(dllPath); (errors.Is(err, os.ErrNotExist) || (err == nil && fi.Size() == 0)) && len(embeddedSQLiteDLL) > 0 {
@@ -113,11 +171,12 @@ func main() {
 		}
 		a.dbPath = dbPath
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title: "电气柜器件库", Width: 1360, Height: 860, MinWidth: 1060, MinHeight: 640,
-			StateKey: "masterlist-native-window-v4", TitleBarStyle: mygo.TitleBarHidden,
-			TitleBarHeight: 42, AutoHideMenuBar: true, Content: ui.View(a.view),
+			Title: "Masterlist", Width: 1360, Height: 860, MinWidth: 1020, MinHeight: 620,
+			StateKey: "masterlist-native-window-v5", TitleBarStyle: mygo.TitleBarHidden,
+			TitleBarHeight: 44, AutoHideMenuBar: true, Content: ui.View(a.view),
 		})
 		a.win, a.appReady = win, true
+		a.applyWindowVibrancy()
 		mygo.Theme.SetSource(mygo.ThemeSystem)
 		a.applyTheme()
 		mygo.Theme.OnUpdated(func() { win.Update(a.applyTheme) })

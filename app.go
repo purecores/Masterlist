@@ -1027,7 +1027,7 @@ func (a *app) refreshResults(keepID int64) {
 				return false
 			}
 		case 2:
-			if p.Enrich == nil || p.Enrich.SAPFollowUp == "" {
+			if p.Enrich == nil || p.Enrich.ValidFollowUp() == "" {
 				return false
 			}
 		case 3:
@@ -2055,8 +2055,10 @@ func (a *app) refreshFileListDisplay() {
 	slices.SortFunc(dirs, func(x, y string) int { return strings.Compare(strings.ToLower(x), strings.ToLower(y)) })
 	rows := make([]fileRow, 0, len(files)+len(dirs))
 	for _, dir := range dirs {
-		rows = append(rows, fileRow{dir: dir, header: true, count: len(grouped[dir])})
-		for _, f := range grouped[dir] {
+		dirFiles := grouped[dir]
+		sortPDFFilesByTimeDesc(dirFiles)
+		rows = append(rows, fileRow{dir: dir, header: true, count: len(dirFiles)})
+		for _, f := range dirFiles {
 			rows = append(rows, fileRow{dir: dir, file: f})
 		}
 	}
@@ -2329,18 +2331,5 @@ func splitPartNumbers(value string) []string {
 }
 
 func looksLikePartNumber(token string) bool {
-	if len(token) < 6 {
-		return false
-	}
-	digits := 0
-	for _, r := range token {
-		switch {
-		case r >= '0' && r <= '9':
-			digits++
-		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '-' || r == '.':
-		default:
-			return false
-		}
-	}
-	return digits >= 4
+	return isValidMaterialNo(token)
 }

@@ -238,6 +238,20 @@ func (s *Store) LoadAll(ctx context.Context) ([]*Part, []WorkbookInfo, Summary, 
 			SourceRow: asInt(v, 36), CreatedAt: asStr(v, 37), UpdatedAt: asStr(v, 38),
 		}
 		p.Discontinued = strings.Contains(p.ExtraJSON, `"discontinued":true`)
+		if rawMfr := strings.TrimSpace(p.Manufacturer); rawMfr != "" {
+			if norm := normalizeBrand(rawMfr); norm != "" && norm != rawMfr {
+				// Preserve original raw brand text in SearchText so Chinese aliases remain searchable.
+				if p.SearchText == "" {
+					p.SearchText = partSearchText(p)
+				} else if !strings.Contains(strings.ToLower(p.SearchText), strings.ToLower(rawMfr)) {
+					p.SearchText += " " + strings.ToLower(rawMfr)
+				}
+				p.Manufacturer = norm
+				if !strings.Contains(strings.ToLower(p.SearchText), strings.ToLower(norm)) {
+					p.SearchText += " " + strings.ToLower(norm)
+				}
+			}
+		}
 		if e := enrichMap[p.BHSNo]; e != nil {
 			applyEnrichment(p, e)
 		} else {
@@ -402,8 +416,8 @@ func enrichmentSearchText(e *PartEnrichment) string {
 	}
 	headingAlt := globalHeadingDict.Counterpart(e.EplanDesc1)
 	return strings.ToLower(strings.Join([]string{
-		e.EplanGroup, e.EplanMfr, e.EplanType, e.EplanOrder,
+		e.EplanGroup, e.EplanMfr, normalizeBrand(e.EplanMfr), e.EplanType, e.EplanOrder,
 		e.EplanDesc1, headingAlt, e.EplanDesc2, e.EplanDesc3, e.EplanTech,
-		e.SAPDesc, e.SAPOldNo, e.SAPFollowUp, e.SAPStatus, e.SAPDims, e.SAPMfr,
+		e.SAPDesc, e.SAPOldNo, e.ValidFollowUp(), e.SAPStatus, e.SAPDims, e.SAPMfr, normalizeBrand(e.SAPMfr),
 	}, " "))
 }

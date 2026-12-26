@@ -321,29 +321,34 @@ func (a *app) themeSwatchCard(prov ThemeProvider) {
 			sh = s.Shadow(s.BoxShadow{Y: 2, Blur: 8, Color: tk.PaneShadow})
 		}
 		return s.Of(
-			s.Direction(s.Vertical), s.Padding(10, 12), s.Gap(7), s.Radius(11),
+			s.Direction(s.Vertical), s.Align(s.Center), s.Padding(11, 10), s.Gap(7), s.Radius(11),
 			s.Background(bg), stBorder(1.25, bd), sh,
 			s.Hover(s.Background(s.Palette.SurfaceHover)),
 		)
 	})).Children(func() {
+		// Symmetric left/right 14px slots keep the 3 palette dots mathematically dead-center
+		// directly above the centered theme name and subtitle.
 		hrow(func() {
-			// 3-dot visual palette swatch preview
+			ui.Box().Style(stSize(14, 14), s.NoShrink(true))
+			ui.Spacer()
 			hrow(func() {
 				for _, col := range sw {
 					ui.Box().Style(stSize(13, 13), s.Radius(6.5), s.Background(col), stBorder(1, s.Palette.Border))
 				}
-			}, s.Gap(4), s.Align(s.Center))
+			}, s.Gap(5), s.Align(s.Center), s.NoShrink(true))
 			ui.Spacer()
-			ui.Show(func() bool { return a.colorThemeSig.Get() == id }, func() {
-				if ic := icon("check"); ic != nil {
-					ui.Icon(ic).Style(s.FontSize(12), s.TextColor(s.Palette.Accent))
-				}
-			})
-		}, s.Align(s.Center))
+			hrow(func() {
+				ui.Show(func() bool { return a.colorThemeSig.Get() == id }, func() {
+					if ic := icon("check"); ic != nil {
+						ui.Icon(ic).Style(s.FontSize(12), s.TextColor(s.Palette.Accent))
+					}
+				})
+			}, stSize(14, 14), stCenter, s.NoShrink(true))
+		}, s.Width(s.Fill), s.Align(s.Center))
 		vcol(func() {
-			ui.Text(prov.Name()).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Palette.Text), s.SingleLine(true))
-			ui.Text(prov.Subtitle()).Style(s.FontSize(10.5), s.FontWeight(400), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-		}, s.Gap(2))
+			ui.Text(prov.Name()).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Palette.Text), s.TextAlign(s.Center), s.SingleLine(true))
+			ui.Text(prov.Subtitle()).Style(s.FontSize(10.5), s.FontWeight(400), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center), s.SingleLine(true))
+		}, s.Width(s.Fill), s.Align(s.Center), s.Gap(2))
 	})
 }
 

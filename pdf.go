@@ -244,12 +244,7 @@ func (s *PDFScanner) runScan(mergeMode bool) (added, removed, kept int, err erro
 	}
 
 	files = dedupePDFIndex(files)
-	slices.SortFunc(files, func(a, b PDFFile) int {
-		if c := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
-			return c
-		}
-		return strings.Compare(a.FullPath, b.FullPath)
-	})
+	sortPDFFilesByTimeDesc(files)
 	lower, pLower := lowerNamesAndPaths(files)
 	grams := buildTrigramIndex(lower)
 	added, removed = diffPDFFiles(oldFiles, files)
@@ -325,6 +320,21 @@ func dedupePDFIndex(files []PDFFile) []PDFFile {
 		out = append(out, f)
 	}
 	return out
+}
+
+func sortPDFFilesByTimeDesc(files []PDFFile) {
+	slices.SortFunc(files, func(a, b PDFFile) int {
+		if a.ModTime != b.ModTime {
+			if a.ModTime > b.ModTime {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.FullPath, b.FullPath)
+	})
 }
 
 func lowerNames(files []PDFFile) []string {
@@ -473,11 +483,26 @@ func (s *PDFScanner) lookupBHS(bhs string) pdfMatch {
 	if total > 1 {
 		p1, p2, p3 := key+"_", key+".", key+"-"
 		slices.SortStableFunc(matches, func(a, b PDFFile) int {
+			// Newest PDFs first (descending modification time at 1-second granularity so
+			// same-second tie-breaks still prefer exact BHS prefix matches).
+			as, bs := a.ModTime/int64(time.Second), b.ModTime/int64(time.Second)
+			if as != bs {
+				if as > bs {
+					return -1
+				}
+				return 1
+			}
 			al, bl := strings.ToLower(a.Name), strings.ToLower(b.Name)
 			ap := strings.HasPrefix(al, p1) || strings.HasPrefix(al, p2) || strings.HasPrefix(al, p3)
 			bp := strings.HasPrefix(bl, p1) || strings.HasPrefix(bl, p2) || strings.HasPrefix(bl, p3)
 			if ap != bp {
 				if ap {
+					return -1
+				}
+				return 1
+			}
+			if a.ModTime != b.ModTime {
+				if a.ModTime > b.ModTime {
 					return -1
 				}
 				return 1
@@ -534,6 +559,7 @@ func (s *PDFScanner) loadCache() {
 			return
 		}
 	}
+	sortPDFFilesByTimeDesc(idx.Files)
 	lower, pLower := lowerNamesAndPaths(idx.Files)
 	grams := buildTrigramIndex(lower)
 	ts, _ := time.Parse(time.RFC3339, idx.ScannedAt)

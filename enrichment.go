@@ -81,46 +81,69 @@ func (e *PartEnrichment) EplanHeading() string {
 }
 
 // EplanAllTech returns all EPLAN technical parameters from column K (Designation 2),
-// column L (Designation 3), and column J (key Technical characteristics) without duplication.
+// column L (Designation 3), and column J (key Technical characteristics), intelligently
+// formatted for units/decimals/spacing and deduplicated cleanly.
 func (e *PartEnrichment) EplanAllTech() string {
 	if e == nil {
 		return ""
 	}
-	var parts []string
-	add := func(v string) {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return
-		}
-		vl := strings.ToLower(v)
-		for _, cur := range parts {
-			if strings.Contains(strings.ToLower(cur), vl) {
-				return
+	var rawParts []string
+	var seenKeys []string
+	addFormatted := func(raw string, prepend bool) {
+		for _, item := range splitFormattedTechParams(raw) {
+			key := techDedupKey(item)
+			covered := false
+			for _, cur := range seenKeys {
+				if cur == key || (len(key) >= 3 && strings.Contains(cur, key)) {
+					covered = true
+					break
+				}
 			}
-		}
-		parts = append(parts, v)
-	}
-	add(e.EplanDesc2)
-	add(e.EplanDesc3)
-	// Include column J (primary key parameter) if it isn't already covered by K/L.
-	if j := strings.TrimSpace(e.EplanTech); j != "" {
-		jl := strings.ToLower(j)
-		covered := false
-		for _, cur := range parts {
-			if strings.Contains(strings.ToLower(cur), jl) {
-				covered = true
-				break
+			if covered {
+				continue
 			}
-		}
-		if !covered {
-			if len(parts) == 0 {
-				parts = append(parts, j)
+			if prepend {
+				rawParts = append([]string{item}, rawParts...)
+				seenKeys = append([]string{key}, seenKeys...)
 			} else {
-				parts = append([]string{j}, parts...)
+				rawParts = append(rawParts, item)
+				seenKeys = append(seenKeys, key)
 			}
 		}
 	}
-	return strings.Join(parts, ", ")
+	addFormatted(e.EplanDesc2, false)
+	addFormatted(e.EplanDesc3, false)
+	// Include column J (primary key parameter) at the front if it isn't already covered by K/L.
+	if j := strings.TrimSpace(e.EplanTech); j != "" {
+		jItems := splitFormattedTechParams(j)
+		for i := len(jItems) - 1; i >= 0; i-- {
+			addFormatted(jItems[i], true)
+		}
+	}
+	return strings.Join(rawParts, ", ")
+}
+
+// SAPFormattedDims returns SAP Size/dimensions cleanly formatted for units and layout.
+func (e *PartEnrichment) SAPFormattedDims() string {
+	if e == nil {
+		return ""
+	}
+	return formatTechParams(e.SAPDims)
+}
+
+// ValidFollowUp extracts only genuine numeric follow-up material numbers (pure digits
+// or legacy digits.digits), filtering out non-material placeholders like REPLACEMENT_PC.
+func (e *PartEnrichment) ValidFollowUp() string {
+	if e == nil {
+		return ""
+	}
+	var out []string
+	for _, tok := range splitPartNumbers(e.SAPFollowUp) {
+		if isValidMaterialNo(tok) {
+			out = append(out, tok)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 // FullEplanDesc returns the heading (column I) for English display compatibility.
@@ -183,25 +206,18 @@ func sapStatusShortLabel(code string) string {
 	return strings.TrimSpace(code)
 }
 
-func sapSpareShortLabel(flag string) string {
-	switch strings.ToUpper(strings.TrimSpace(flag)) {
-	case "A":
-		return "A · 关键"
-	case "B":
-		return "B · 常用"
-	case "C":
-		return "C · 一般"
-	case "V":
-		return "V · 易损"
-	case "X":
-		return "X · 备件"
-	case "0":
-		return "0 · 非备件"
-	case "":
+// sapSpareGrade returns the concise SAP spare grade letter ("A", "B", "C", "V", "X", ...)
+// and returns "" when no grade is assigned (empty or "0").
+func sapSpareGrade(flag string) string {
+	g := strings.ToUpper(strings.TrimSpace(flag))
+	if g == "" || g == "0" {
 		return ""
-	default:
-		return flag
 	}
+	return g
+}
+
+func sapSpareShortLabel(flag string) string {
+	return sapSpareGrade(flag)
 }
 
 func sapProcShortLabel(proc string) string {
@@ -424,7 +440,7 @@ func applyEnrichment(p *Part, e *PartEnrichment) {
 		p.OrderNo = e.EplanOrder
 	}
 	if strings.TrimSpace(p.Manufacturer) == "" {
-		p.Manufacturer = valueOr(e.EplanMfr, e.SAPMfr)
+		p.Manufacturer = normalizeBrand(valueOr(e.EplanMfr, e.SAPMfr))
 	}
 	if strings.TrimSpace(p.Spec) == "" {
 		p.Spec = valueOr(e.EplanType, valueOr(e.EplanAllTech(), e.SAPDims))
@@ -481,14 +497,14 @@ func buildExtendedParts(masterParts []*Part, enrichments map[string]*PartEnrichm
 			BHSNo:         e.BHSNo,
 			DescriptionEN: valueOr(e.EplanHeading(), e.SAPCleanDesc()),
 			Spec:          valueOr(e.EplanType, valueOr(e.EplanAllTech(), e.SAPDims)),
-			Manufacturer:  valueOr(e.EplanMfr, e.SAPMfr),
+			Manufacturer:  normalizeBrand(valueOr(e.EplanMfr, e.SAPMfr)),
 			OrderNo:       e.EplanOrder,
 			Category:      "EPLAN / SAP 扩展库",
 			Subcategory:   sheet,
 			Price:         e.SAPPriceText(),
-			SpareLevel:    e.SAPSpare,
+			SpareLevel:    sapSpareGrade(e.SAPSpare),
 			AlternateNo:   e.SAPOldNo,
-			RelatedPart:   e.SAPFollowUp,
+			RelatedPart:   e.ValidFollowUp(),
 			Status:        status,
 			Origin:        "eplan_sap",
 			SourceFile:    virtualEplanSAPFile,

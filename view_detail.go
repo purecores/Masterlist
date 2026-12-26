@@ -164,24 +164,31 @@ func (a *app) detailHeader(p *Part) {
 			}, s.Align(s.Center), s.Gap(8), s.Margin(4, 0, 0, 0))
 		}
 
-		// Row 5: High-signal top status strip (SAP 状态 50/标红99 + 备件 + 净价; 采购留在下方 SAP 卡片)
+		// Row 5: High-signal top status strip (SAP 状态 50/标红99 + 备件等级 A/B/C/V + 净价)
 		sapCode := ""
-		spareTxt := ""
+		spareGrade := ""
+		spareTip := ""
 		priceTxt := strings.TrimSpace(p.Price)
 		sapBlocked := false
 		if p.Enrich != nil {
 			sapCode = strings.TrimSpace(p.Enrich.SAPStatus)
 			sapBlocked = p.Enrich.IsSAPBlocked()
-			if sp := sapSpareShortLabel(p.Enrich.SAPSpare); sp != "" {
-				spareTxt = "备件 " + sp
+			if g := sapSpareGrade(p.Enrich.SAPSpare); g != "" {
+				spareGrade = g
+				spareTip = "SAP 备件等级：" + sapSpareLabel(p.Enrich.SAPSpare)
 			}
 			if pr := p.Enrich.SAPPriceText(); pr != "" {
 				priceTxt = pr
 			}
-		} else if sp := sapSpareShortLabel(p.SpareLevel); sp != "" {
-			spareTxt = "备件 " + sp
+		} else if g := sapSpareGrade(p.SpareLevel); g != "" {
+			spareGrade = g
+			spareTip = "备件等级：" + sapSpareLabel(p.SpareLevel)
 		}
-		if sapCode != "" || spareTxt != "" || priceTxt != "" {
+		validFollowUp := ""
+		if p.Enrich != nil {
+			validFollowUp = p.Enrich.ValidFollowUp()
+		}
+		if sapCode != "" || spareGrade != "" || priceTxt != "" {
 			hrow(func() {
 				if sapCode != "" {
 					bgFn := func() s.Color { return a.tk().SuccessBg }
@@ -200,12 +207,12 @@ func (a *app) detailHeader(p *Part) {
 						ui.Text(sapCode).Style(stMono, s.FontSize(11), s.FontWeight(600), s.TextColor(fgFn), s.SingleLine(true))
 					})
 				}
-				if spareTxt != "" {
-					ui.Row().Style(
+				if spareGrade != "" {
+					ui.Row().Tooltip(spareTip).Style(
 						s.Height(20), s.Padding(0, 7), s.Radius(6), s.Align(s.Center), s.NoShrink(true),
 						s.Background(func() s.Color { return a.tk().Pill }),
 					).Children(func() {
-						ui.Text(spareTxt).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+						ui.Text(spareGrade).Style(stMono, s.FontSize(11), s.FontWeight(600), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 					})
 				}
 				if priceTxt != "" {
@@ -216,25 +223,20 @@ func (a *app) detailHeader(p *Part) {
 						ui.Text("¥"+priceTxt).Style(stMono, s.FontSize(11), s.FontWeight(500), s.TextColor(s.Palette.Text), s.SingleLine(true))
 					})
 				}
-				if sapBlocked && p.Enrich != nil {
-					if fu := strings.TrimSpace(p.Enrich.SAPFollowUp); fu != "" {
-						ui.Spacer()
-						if looksLikePartNumber(fu) {
-							ui.ButtonBase().Label("跳转 "+fu).Tooltip("跳转到替代料 "+fu).OnClick(func() {
-								if !a.jumpToPart(fu) {
-									a.copyText(fu)
-								}
-							}).Style(
-								s.Height(20), s.Padding(0, 6), s.Radius(6), s.Align(s.Center),
-								s.Background(func() s.Color { return a.tk().DangerBg }),
-								s.Hover(s.Background(s.Palette.SurfaceHover)),
-							).Children(func() {
-								ui.Text("→ "+fu).Style(stMono, s.FontSize(11), s.FontWeight(600), s.TextColor(func() s.Color { return a.tk().DangerText }), s.SingleLine(true))
-							})
-						} else {
-							ui.Text(fu).Selectable().Style(s.FontSize(10.5), s.FontWeight(500), s.TextColor(func() s.Color { return a.tk().DangerText }), s.SingleLine(true))
+				if sapBlocked && validFollowUp != "" {
+					fu := splitPartNumbers(validFollowUp)[0]
+					ui.Spacer()
+					ui.ButtonBase().Label("跳转 "+fu).Tooltip("跳转到替代料 "+fu).OnClick(func() {
+						if !a.jumpToPart(fu) {
+							a.copyText(fu)
 						}
-					}
+					}).Style(
+						s.Height(20), s.Padding(0, 6), s.Radius(6), s.Align(s.Center),
+						s.Background(func() s.Color { return a.tk().DangerBg }),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+					).Children(func() {
+						ui.Text("→ "+fu).Style(stMono, s.FontSize(11), s.FontWeight(600), s.TextColor(func() s.Color { return a.tk().DangerText }), s.SingleLine(true))
+					})
 				}
 			}, s.Gap(6), s.Align(s.Center), s.Wrap(true), s.Margin(6, 0, 0, 0))
 		}
@@ -282,10 +284,12 @@ func (a *app) sapSection(p *Part) {
 	if !e.HasSAP() {
 		return
 	}
+	sapMfr := normalizeBrand(e.SAPMfr)
+	sapDims := e.SAPFormattedDims()
 	cleanDesc := e.SAPCleanDesc()
-	procTxt := sapProcShortLabel(e.SAPProcType)
+	validFollowUp := e.ValidFollowUp()
 	// Skip empty SAP card if every non-header field is empty.
-	if e.SAPMfr == "" && e.SAPDims == "" && cleanDesc == "" && procTxt == "" && e.SAPFollowUp == "" && e.SAPOldNo == "" {
+	if sapMfr == "" && sapDims == "" && cleanDesc == "" && validFollowUp == "" && e.SAPOldNo == "" {
 		return
 	}
 	vcol(func() {
@@ -297,20 +301,19 @@ func (a *app) sapSection(p *Part) {
 			}
 		}, s.Align(s.Center))
 
-		// Row 1: 品牌 + 规格 on one row; Row 2: 描述 (stripped) + 采购 (low-priority)
+		// Row 1: 品牌 + 规格 on one row; Row 2: 描述 (stripped, full width)
 		sapDimsKind := "mono"
-		if a.splitTechSig.Peek() && len(splitCommaParams(e.SAPDims)) > 1 {
+		if a.splitTechSig.Peek() && len(splitCommaParams(sapDims)) > 1 {
 			sapDimsKind = "split-mono"
 		}
 		fields := [][3]string{
-			{"品牌", e.SAPMfr, ""},
-			{"规格", e.SAPDims, sapDimsKind},
-			{"描述", cleanDesc, ""},
-			{"采购", procTxt, ""},
+			{"品牌", sapMfr, ""},
+			{"规格", sapDims, sapDimsKind},
+			{"描述", cleanDesc, "full"},
 		}
 		a.kvGrid(p.ID, fields, e.IsSAPBlocked())
 
-		for _, linkRow := range [][2]string{{"替代料", e.SAPFollowUp}, {"旧料号", e.SAPOldNo}} {
+		for _, linkRow := range [][2]string{{"替代料", validFollowUp}, {"旧料号", e.SAPOldNo}} {
 			val := strings.TrimSpace(linkRow[1])
 			if val == "" {
 				continue
@@ -400,7 +403,7 @@ func (a *app) excelInfoSection(p *Part) {
 		altNo = ""
 	}
 	relNo := strings.TrimSpace(p.RelatedPart)
-	if p.Enrich != nil && strings.EqualFold(relNo, strings.TrimSpace(p.Enrich.SAPFollowUp)) {
+	if p.Enrich != nil && strings.EqualFold(relNo, strings.TrimSpace(p.Enrich.ValidFollowUp())) {
 		relNo = ""
 	}
 	remark := strings.TrimSpace(p.Remark)
@@ -454,11 +457,11 @@ func (a *app) excelInfoSection(p *Part) {
 
 		if remark != "" {
 			vcol(func() {
-				ui.Text("备注").Style(s.FontSize(10.5), s.FontWeight(400), s.TextColor(func() s.Color { return a.tk().TextFaint }), s.SingleLine(true))
+				ui.Text("备注").Style(s.FontSize(10.5), s.FontWeight(400), s.TextColor(func() s.Color { return a.tk().TextFaint }), s.TextAlign(s.Start), s.SingleLine(true))
 				a.copyOnDbl(ui.Spans(a.matchSpans(p.ID, remark)).Selectable().Style(
-					s.FontSize(12), s.FontWeight(450), s.LineHeight(1.42), s.TextColor(s.Palette.Text), s.Wrap(true),
+					s.FontSize(12), s.FontWeight(500), s.LineHeight(1.4), s.TextColor(s.Palette.Text), s.TextAlign(s.Start), s.Wrap(true),
 				), remark)
-			}, s.Padding(7, 10), s.Gap(2), s.Radius(8), s.Background(func() s.Color { return a.tk().Subtle }))
+			}, s.Width(s.Fill), s.Align(s.Start), s.Gap(2))
 		}
 	}, s.Padding(11, 0), s.Gap(8))
 }

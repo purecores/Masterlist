@@ -816,8 +816,8 @@ func TestEplanSAPEnrichmentAndExtendedLibrary(t *testing.T) {
 	if en.EplanHeading() != "Analog output terminal" {
 		t.Errorf("EplanHeading = %q, want 'Analog output terminal'", en.EplanHeading())
 	}
-	if got := en.EplanAllTech(); got != "0-10V, 4 outputs, 4AO" {
-		t.Errorf("EplanAllTech = %q, want '0-10V, 4 outputs, 4AO'", got)
+	if got := en.EplanAllTech(); got != "0-10 V, 4 outputs, 4AO" {
+		t.Errorf("EplanAllTech = %q, want '0-10 V, 4 outputs, 4AO'", got)
 	}
 	if en.EplanImage != "" || en.EplanSMacro != "" || en.EplanGMacro != "" || en.EplanWidth != 0 || en.EplanHeight != 0 || en.EplanDepth != 0 {
 		t.Errorf("EPLAN image/macros/dims should be ignored, got img=%q sm=%q gm=%q dims=(%v,%v,%v)",
@@ -867,12 +867,12 @@ func TestEplanSAPEnrichmentAndExtendedLibrary(t *testing.T) {
 	a.query = ""
 	a.refreshResults(0)
 	tt := ui.NewTester(a.view, 1360, 860)
-	for _, want := range []string{"扩展库", "SAP 98", "98", "SAP", "EPLAN", "OUTPUT MODULE", "Analog output terminal", "0-10V, 4 outputs, 4AO", "ORD-EL4004", "原表信息"} {
+	for _, want := range []string{"扩展库", "SAP 98", "98", "SAP", "EPLAN", "OUTPUT MODULE", "Analog output terminal", "0-10 V, 4 outputs, 4AO", "ORD-EL4004", "原表信息"} {
 		if !tt.HasText(want) {
 			t.Errorf("UI missing expected enrichment text %q", want)
 		}
 	}
-	for _, unwanted := range []string{"12 × 100 × 68", "EL4004.ema", "外形尺寸", "原理图宏", "图形宏", "供货"} {
+	for _, unwanted := range []string{"12 × 100 × 68", "EL4004.ema", "外形尺寸", "原理图宏", "图形宏", "供货", "采购", "F · 外购", "E · 自制", "备件 A"} {
 		if tt.HasText(unwanted) {
 			t.Errorf("UI should not display ignored/duplicated field %q", unwanted)
 		}
@@ -1062,7 +1062,7 @@ func TestEplanHeadingDictSplitTechAndHarmonyTheme(t *testing.T) {
 
 	// 3. Comma-split technical parameter helper & persistence.
 	split := splitCommaParams("5-5.2mm, White, Plain")
-	if len(split) != 3 || split[0] != "5-5.2mm" || split[1] != "White" || split[2] != "Plain" {
+	if len(split) != 3 || split[0] != "5-5.2 mm" || split[1] != "White" || split[2] != "Plain" {
 		t.Errorf("splitCommaParams = %#v", split)
 	}
 	cfg := defaultConfig()
@@ -1085,5 +1085,188 @@ func TestEplanHeadingDictSplitTechAndHarmonyTheme(t *testing.T) {
 	hm := GetTheme("harmony").Resolve(false)
 	if hm.GlassMode != GlassLightField || !hm.GlassOnPanes || hm.LightOrbCount == 0 {
 		t.Errorf("harmony should enable GlassLightField + GlassOnPanes + LightOrbs: %+v", hm)
+	}
+}
+
+func TestDetailFormattingBrandsPDFSortAndAlignment(t *testing.T) {
+	// 1. Material number validation: pure digits & legacy digits.digits only; pure English rejected.
+	for _, valid := range []string{"851216124", "179138", "179138.01", "170162.01", "171641.04"} {
+		if !isValidMaterialNo(valid) || !looksLikePartNumber(valid) {
+			t.Errorf("expected valid material number %q", valid)
+		}
+	}
+	for _, invalid := range []string{"REPLACEMENT_PC", "UPGRADE_PC", "REPLACEMENT_M", "NONEED_PC", "GREMIUM_PC", "REPLACEMENT_PU", "EL4004", "ABC12345", "123", "1.0"} {
+		if isValidMaterialNo(invalid) || looksLikePartNumber(invalid) {
+			t.Errorf("expected invalid material number %q", invalid)
+		}
+	}
+	enrFake := &PartEnrichment{SAPFollowUp: "REPLACEMENT_PC"}
+	if got := enrFake.ValidFollowUp(); got != "" {
+		t.Errorf("ValidFollowUp(REPLACEMENT_PC) = %q, want empty", got)
+	}
+	enrLeg := &PartEnrichment{SAPFollowUp: "179138.01"}
+	if got := enrLeg.ValidFollowUp(); got != "179138.01" {
+		t.Errorf("ValidFollowUp(179138.01) = %q, want '179138.01'", got)
+	}
+
+	// 2. Brand normalization: mixed CN+EN -> English; pure Chinese preserved; verified aliases unified.
+	brandCases := [][2]string{
+		{"Pfannenberg 百能堡", "Pfannenberg"},
+		{"湾测/Wonsor", "Wonsor"},
+		{"Eagtop鹰峰", "Eagtop"},
+		{"Rittal 威图", "Rittal"},
+		{"SZGRT格瑞特", "SZGRT"},
+		{"祺 晨 QICHEN", "QICHEN"},
+		{"旗亚 Flagat", "Flagat"},
+		{"GRL 金莱勒", "GRL"},
+		{"Dong An", "DongAn"},
+		{"DONGAN", "DongAn"},
+		{"Schnieider", "Schneider"},
+		{"Schenider", "Schneider"},
+		{"Littlelfuse", "Littelfuse"},
+		{"BUSSMANA", "Bussmann"},
+		{"Kock", "Koch"},
+		{"SIEMENS AG, ZN REGENSBURG", "Siemens"},
+		{"WAGO KONTAKTTECHNIK GMBH", "WAGO"},
+		{"Kss/Zhetian", "KSS/ZheTian"},
+		// Pure Chinese & single-letter Chinese markers must remain untouched.
+		{"鹰峰", "鹰峰"},
+		{"东安", "东安"},
+		{"鸿祥", "鸿祥"},
+		{"S号", "S号"},
+	}
+	for _, tc := range brandCases {
+		if got := normalizeBrand(tc[0]); got != tc[1] {
+			t.Errorf("normalizeBrand(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	// 3. Smart technical parameter formatting & safety preservation.
+	techCases := [][2]string{
+		{"4G2,5mm²(), 4G14AWG", "4G2.5 mm², 4G14 AWG"},
+		{"0,28-0,40A", "0.28-0.40 A"},
+		{"5 kΩ, 5KOHM", "5 kΩ"},
+		{"500V, 15000 μF, 15000uF", "500 V, 15000 μF"},
+		{"8.1NM/15A/3550UPM", "8.1 Nm/15 A/3550 rpm"},
+		{"250x150x80mm", "250×150×80 mm"},
+		{"16-35 QMM", "16-35 mm²"},
+		{"120 OHM 0,25 WATT", "120 Ω 0.25 W"},
+		{"380-415V/50HZ", "380-415 V/50 Hz"},
+		// Safety checks: must NOT corrupt wavelength nm, comma lists, model codes, German contacts.
+		{"650nm", "650nm"},
+		{"1,2,3", "1, 2, 3"},
+		{"BAF 1,5xxxD", "BAF 1, 5xxxD"},
+		{"1Ö/1S/2.5A/230VAC", "1Ö/1S/2.5 A/230 VAC"},
+		{"43 - D1=10H7 D2=20H7", "43 - D1=10H7 D2=20H7"},
+	}
+	for _, tc := range techCases {
+		if got := formatTechParams(tc[0]); got != tc[1] {
+			t.Errorf("formatTechParams(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	// 4. PDF sorting: newest first (ModTime descending) in both FindForBHS and fileListDialog.
+	tmp := t.TempDir()
+	pdfDir := filepath.Join(tmp, "pdfs")
+	if err := os.MkdirAll(pdfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tOld := time.Date(2023, 5, 1, 10, 0, 0, 0, time.UTC)
+	tMid := time.Date(2024, 8, 15, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 2, 20, 10, 0, 0, 0, time.UTC)
+	for _, spec := range []struct {
+		name string
+		body string
+		mt   time.Time
+	}{
+		{"851160675_old.pdf", "old-content-1", tOld},
+		{"851160675_new.pdf", "new-content-123", tNew},
+		{"851160675_mid.pdf", "mid-content-12", tMid},
+	} {
+		p := filepath.Join(pdfDir, spec.name)
+		if err := os.WriteFile(p, []byte(spec.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, spec.mt, spec.mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sc := NewPDFScanner(tmp, []string{"pdfs"})
+	sc.Scan()
+	gotPDFs := sc.FindForBHS("851160675")
+	if len(gotPDFs) != 3 || gotPDFs[0].Name != "851160675_new.pdf" || gotPDFs[1].Name != "851160675_mid.pdf" || gotPDFs[2].Name != "851160675_old.pdf" {
+		t.Fatalf("PDFs not sorted newest-first: %+v", gotPDFs)
+	}
+
+	// 5. Detail UI checks: spare grade 'B' without '备件', grade '0' omitted, no '采购'/'F · 外购',
+	//    no 'REPLACEMENT_PC' follow-up, left-aligned 备注, and centered theme cards in Settings.
+	a := newApp("data/masterlist.db", "", false)
+	a.exeDir = tmp
+	a.loading = false
+	a.loadingSig.Set(false)
+	a.parts = []*Part{
+		{
+			ID: 1, BHSNo: "851160675", DescriptionCN: "模拟量输出模块", Spec: "EL4004",
+			Manufacturer: normalizeBrand("Pfannenberg 百能堡"), Category: "PLC",
+			Remark: "需配端子排使用", Status: "active", SourceFile: "Master E-list_PLC.xlsx",
+			Enrich: &PartEnrichment{
+				BHSNo: "851160675", SAPPlant: "6100", SAPStatus: "99", SAPSpare: "B",
+				SAPPrice: 120.5, SAPProcType: "F", SAPFollowUp: "REPLACEMENT_PC",
+				SAPMfr: "PFANNENBERG EUROPE GMBH", SAPDims: "4G2,5mm²()",
+			},
+		},
+		{
+			ID: 2, BHSNo: "851160676", DescriptionCN: "无等级测试", Spec: "EL1008",
+			Manufacturer: "Beckhoff", Category: "PLC", Status: "active",
+			Enrich: &PartEnrichment{
+				BHSNo: "851160676", SAPPlant: "6100", SAPStatus: "50", SAPSpare: "0",
+				SAPProcType: "E",
+			},
+		},
+	}
+	a.allParts = a.parts
+	a.refreshResults(1)
+
+	tt := ui.NewTester(a.view, 1360, 860)
+	if !tt.HasText("B") || !tt.HasText("Pfannenberg") || !tt.HasText("4G2.5 mm²") || !tt.HasText("需配端子排使用") {
+		t.Errorf("detail view missing expected formatted fields, texts=%v", tt.Texts())
+	}
+	for _, bad := range []string{"备件 B", "备件", "采购", "F · 外购", "E · 自制", "REPLACEMENT_PC", "替代料"} {
+		if tt.HasText(bad) {
+			t.Errorf("detail view should NOT display %q", bad)
+		}
+	}
+	// Verify 备注 label aligns flush-left with fields above it (类别) inside 原表信息.
+	catR, okCat := tt.Find("类别")
+	remR, okRem := tt.Find("备注")
+	if !okCat || !okRem {
+		t.Fatalf("expected 类别(%v) and 备注(%v) labels in detail panel", okCat, okRem)
+	}
+	if dx := remR.X - catR.X; dx < -1 || dx > 1 {
+		t.Errorf("备注 should align flush-left with 类别: 类别.X=%.1f 备注.X=%.1f", catR.X, remR.X)
+	}
+
+	// Verify second part with SAPSpare="0" does NOT display "0" spare pill or "非备件".
+	a.selectedIDSig.Set(2)
+	tt.Frame()
+	if tt.HasText("0 · 非备件") || tt.HasText("E · 自制") || tt.HasText("采购") {
+		t.Errorf("part with SAPSpare=0 should not show spare or procurement labels")
+	}
+
+	// Open settings dialog and verify theme cards render cleanly with centered title/subtitle.
+	a.openDatasheetSettings()
+	tt.Frame()
+	if !tt.HasText("ColorOS 17 液态") || !tt.HasText("鸿蒙光场") {
+		t.Errorf("settings theme gallery missing expected theme titles")
+	}
+	cardR, okCard := tt.Find("ColorOS 17 液态")
+	subR, okSub := tt.Find(GetTheme("coloros").Subtitle())
+	if !okCard || !okSub {
+		t.Fatalf("expected theme card(%v) and subtitle(%v)", okCard, okSub)
+	}
+	cardCX := cardR.X + cardR.W/2
+	subCX := subR.X + subR.W/2
+	if dx := subCX - cardCX; dx < -2 || dx > 2 {
+		t.Errorf("theme card subtitle not centered inside card: cardCX=%.1f subCX=%.1f", cardCX, subCX)
 	}
 }

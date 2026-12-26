@@ -226,20 +226,8 @@ func (d *HeadingDict) Counterpart(raw string) string {
 	return zh
 }
 
-// splitCommaParams splits a technical parameter string by ASCII/CJK commas cleanly.
+// splitCommaParams splits a technical parameter string safely (preserving European
+// decimal commas) and formats each item's units and typography cleanly.
 func splitCommaParams(raw string) []string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	parts := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == '，' || r == ';' || r == '；'
-	})
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if t := strings.TrimSpace(p); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
+	return splitFormattedTechParams(raw)
 }

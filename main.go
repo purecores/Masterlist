@@ -184,6 +184,7 @@ func main() {
 			_ = win.SetIcon(appIconBytes)
 		}
 		win.OnClose(a.handleClose)
+		win.OnFileDrop(a.handleWindowFileDrop)
 		if runtime.GOOS == "darwin" {
 			mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{{Role: mygo.RoleAppMenu}, {Role: mygo.RoleEditMenu}, {Role: mygo.RoleWindowMenu}}))
 		}

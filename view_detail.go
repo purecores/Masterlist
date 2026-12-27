@@ -13,23 +13,36 @@ import (
 func (a *app) detailPanel() {
 	panel := vcol(func() {
 		ui.Dynamic(func() {
+			bomMode := a.bom.activeSig.Get()
 			selID := a.selectedIDSig.Get()
-			_, _, _, _ = a.resultsSig.Get(), a.searchVerSig.Get(), a.splitTechSig.Get(), a.headingVerSig.Get()
+			bomComp := a.bom.selectedCompSig.Get()
+			_, _, _, _, _ = a.resultsSig.Get(), a.searchVerSig.Get(), a.splitTechSig.Get(), a.headingVerSig.Get(), a.bom.verSig.Get()
 			var p *Part
-			for _, item := range a.results {
-				if item.ID == selID {
-					p = item
-					break
+			if bomMode {
+				p = a.bomSelectedPart()
+			} else {
+				for _, item := range a.results {
+					if item.ID == selID {
+						p = item
+						break
+					}
 				}
 			}
 			if p == nil {
-				emptyState("info", "未选择器件")
+				if bomMode {
+					emptyState("info", "点击左侧 BOM 物料查看溯源与主库详情")
+				} else {
+					emptyState("info", "未选择器件")
+				}
 				return
 			}
 			a.detailHeader(p)
 			ui.Divider().Style(s.Background(func() s.Color { return a.tk().BorderSubtle }))
 			ui.ScrollView().TrackScroll(a.detailScroll).Selectable().Style(s.Grow(1), s.Padding(4, 16, 16, 16)).Children(func() {
 				ui.Column().Dividers(a.stDiv()).Children(func() {
+					if bomMode {
+						a.bomTraceDetailSection(bomComp)
+					}
 					a.datasheetSection(p)
 					a.sapSection(p)
 					a.eplanSection(p)

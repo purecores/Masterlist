@@ -92,6 +92,7 @@ type app struct {
 	detailScroll *ui.ScrollState
 	resultListEl *ui.ListElement[*Part, int64]
 	uiCtx        *ui.Context
+	bom          *bomWorkspace
 }
 
 const extWorkbookSel = -2
@@ -236,6 +237,7 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 		colWidthsSig:     ui.NewSignal([7]float32{88, 220, 175, 96, 102, 36, 52}),
 		compactWidthsSig: ui.NewSignal([5]float32{92, 280, 160, 96, 86}),
 		detailScroll:     ui.NewScrollState(),
+		bom:              newBomWorkspace(),
 	}
 	a.trayStatusSig.Set(a.trayStatusLine())
 	return a
@@ -298,6 +300,9 @@ func (a *app) applyLoaded(parts []*Part, books []WorkbookInfo, summary Summary, 
 		}
 	}
 	a.applyExcludedFilter(keepID, selFile, selSheet)
+	if a.bom != nil && a.bom.bomA != nil && a.bom.bomB != nil {
+		a.bomRecompute()
+	}
 }
 
 func (a *app) applyExcludedFilter(keepID int64, selFile, selSheet string) {
@@ -1787,11 +1792,17 @@ func (a *app) openAdd() {
 }
 
 func (a *app) openEdit() {
-	if p := a.selectedPart(); p != nil {
-		if p.Origin == "eplan_sap" || p.ID < 0 {
+	var p *Part
+	if a.bom != nil && a.bom.activeSig.Peek() {
+		p = a.bomSelectedPart()
+	} else {
+		p = a.selectedPart()
+	}
+	if p != nil {
+		if p.Origin == "eplan_sap" || p.Origin == "bom_transient" || p.ID <= 0 {
 			draft := *p
 			draft.ID, draft.Origin, draft.SourceFile, draft.SourceSheet = 0, "manual", "", ""
-			if draft.Category == "EPLAN / SAP 扩展库" {
+			if draft.Category == "" || draft.Category == "EPLAN / SAP 扩展库" {
 				draft.Category = "Electronic"
 			}
 			a.editing, a.draft, a.formOpen = false, draft, true

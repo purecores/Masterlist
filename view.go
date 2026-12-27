@@ -38,6 +38,12 @@ func (a *app) view() {
 	})
 
 	ui.Shortcut(ui.Cmd, ui.KeyF, func() {
+		if a.bom.activeSig.Peek() {
+			if a.bom.searchEl.Valid() {
+				a.bom.searchEl.Focus()
+			}
+			return
+		}
 		if a.searchEl.Valid() {
 			a.searchEl.Focus()
 		}
@@ -73,8 +79,19 @@ func (a *app) mainShell() {
 	shell := vcol(func() {
 		a.topNavBar()
 		hrow(func() {
-			a.masterColumn()
-			ui.Show(func() bool { return a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() != 0) }, a.detailPanel)
+			ui.Show(a.bom.activeSig.Get, a.bomWorkspaceView, a.masterColumn)
+			ui.Show(func() bool {
+				if a.detailPinnedSig.Get() {
+					return true
+				}
+				if !a.inspectorSig.Get() {
+					return false
+				}
+				if a.bom.activeSig.Get() {
+					return a.bom.selectedCompSig.Get() != ""
+				}
+				return a.selectedIDSig.Get() != 0
+			}, a.detailPanel)
 		}, s.Grow(1), s.MinHeight(0), s.Padding(0, 12, 12, 12), s.Gap(10), s.Align(s.Stretch))
 	}, stFill, a.shellCanvasStyle())
 	a.attachLightFieldBackdrop(shell)
@@ -144,8 +161,9 @@ func (a *app) topNavBar() {
 
 		// Enclosed recessed switcher frame so unselected tabs sit clearly distinct from the canvas.
 		hrow(func() {
-			allActive := func() bool { return a.workbookSelSig.Get() == -1 }
+			allActive := func() bool { return !a.bom.activeSig.Get() && a.workbookSelSig.Get() == -1 }
 			navTab("全部", allActive, func() {
+				a.closeBomWorkspace()
 				a.wbPopOpenSig.Set(false)
 				a.selectWorkbook(-1)
 			}, func() {
@@ -153,8 +171,9 @@ func (a *app) topNavBar() {
 				ui.Text(func() string { return formatInt(a.summarySig.Get().Total) }).Style(a.stMeta())
 			})
 
-			wbActive := func() bool { return a.workbookSelSig.Get() >= 0 }
+			wbActive := func() bool { return !a.bom.activeSig.Get() && a.workbookSelSig.Get() >= 0 }
 			wbBtn := navTab("原表", wbActive, func() {
+				a.closeBomWorkspace()
 				a.wbFilterSig.Set("")
 				a.wbPopOpenSig.Set(!a.wbPopOpenSig.Peek())
 			}, func() {
@@ -177,8 +196,9 @@ func (a *app) topNavBar() {
 			ui.Popover(wbBtn, a.wbPopOpenSig, a.workbookPopover, ui.Placement{Side: ui.SideBottom, Align: s.Center, Offset: 6})
 
 			ui.Show(func() bool { return a.extCountSig.Get() > 0 }, func() {
-				extActive := func() bool { return a.workbookSelSig.Get() == extWorkbookSel }
+				extActive := func() bool { return !a.bom.activeSig.Get() && a.workbookSelSig.Get() == extWorkbookSel }
 				navTab("扩展库", extActive, func() {
+					a.closeBomWorkspace()
 					a.wbPopOpenSig.Set(false)
 					a.selectWorkbook(extWorkbookSel)
 				}, func() {
@@ -195,6 +215,22 @@ func (a *app) topNavBar() {
 				ui.Text("手册").Style(s.FontSize(12.5), s.FontWeight(navTabWeight(pdfActive)), s.SingleLine(true))
 				ui.Show(func() bool { _ = a.pdfVerSig.Get(); return a.pdfScanner.Count() > 0 }, func() {
 					ui.Text(func() string { _ = a.pdfVerSig.Get(); return formatInt(a.pdfScanner.Count()) }).Style(a.stMeta())
+				})
+			})
+
+			bomActive := func() bool { return a.bom.activeSig.Get() }
+			navTab("BOM 对比", bomActive, func() {
+				a.openBomWorkspace()
+			}, func() {
+				ui.Text("BOM 对比").Style(s.FontSize(12.5), s.FontWeight(navTabWeight(bomActive)), s.SingleLine(true))
+				ui.Show(a.bom.hasDataSig.Get, func() {
+					ui.Text(func() string {
+						_ = a.bom.verSig.Get()
+						if a.bom.comparison != nil {
+							return formatInt(a.bom.comparison.Summary.CoreDiffCount)
+						}
+						return ""
+					}).Style(a.stMeta())
 				})
 			})
 		}, s.Padding(3), s.Gap(2), s.Radius(11), s.Align(s.Center),

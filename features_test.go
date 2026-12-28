@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"image"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1458,5 +1460,87 @@ func TestMemoryOptimizationInvariants(t *testing.T) {
 	a.selectWorkbook(-1)
 	if len(a.extParts) != 0 {
 		t.Fatalf("expected extParts to be released after leaving 扩展库, got %d", len(a.extParts))
+	}
+}
+
+func TestTopNavDigitVisualAlignment(t *testing.T) {
+	registerAppFonts(".")
+	dir := t.TempDir()
+	a := newApp(dir, "", false)
+	a.loading = false
+	a.loadingSig.Set(false)
+	a.allParts = []*Part{{ID: 1, BHSNo: "851100001", DescriptionCN: "测试"}}
+	a.parts = a.allParts
+	a.allSummary = Summary{Total: 5896}
+	a.summary = a.allSummary
+	a.summarySig.Set(a.summary)
+	books := make([]WorkbookInfo, 42)
+	for i := range books {
+		books[i] = WorkbookInfo{SourceFile: "Test.xlsx", Count: 100}
+	}
+	a.books = books
+	a.booksSig.Set(books)
+	a.extCountSig.Set(9151)
+	a.refreshResults(0)
+
+	const scale = 2.0
+	tt := ui.NewTester(a.view, 1280, 120)
+	tt.SetScale(scale)
+	tt.Frame()
+	tt.Frame()
+	img := tt.Image()
+
+	measureMid := func(im image.Image, x0d, y0d, x1d, y1d float32) float64 {
+		b := im.Bounds()
+		x0 := max(b.Min.X, int(math.Floor(float64(x0d*scale))))
+		x1 := min(b.Max.X, int(math.Ceil(float64(x1d*scale))))
+		y0 := max(b.Min.Y, int(math.Floor(float64(y0d*scale))))
+		y1 := min(b.Max.Y, int(math.Ceil(float64(y1d*scale))))
+		bgR, bgG, bgB, _ := im.At(x0, y0).RGBA()
+		bgRf, bgGf, bgBf := float64(bgR>>8), float64(bgG>>8), float64(bgB>>8)
+		minY, maxY := math.Inf(1), math.Inf(-1)
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				cr, cg, cb, _ := im.At(x, y).RGBA()
+				diff := (math.Abs(float64(cr>>8)-bgRf) + math.Abs(float64(cg>>8)-bgGf) + math.Abs(float64(cb>>8)-bgBf)) / 3.0
+				if diff > 14 {
+					if float64(y) < minY {
+						minY = float64(y)
+					}
+					if float64(y) > maxY {
+						maxY = float64(y)
+					}
+				}
+			}
+		}
+		if math.IsInf(minY, 1) {
+			t.Fatalf("no ink found in region (%.1f,%.1f)-(%.1f,%.1f)", x0d, y0d, x1d, y1d)
+		}
+		return (minY + maxY + 1) / (2.0 * scale)
+	}
+
+	// Verify both comma-formatted counts (measuring digits only, excluding comma descender)
+	// and plain counts align optically to the CJK label midline within <= 0.5 DIP.
+	checks := []struct {
+		label      string
+		count      string
+		digitStart float32
+	}{
+		{"全部", "5,896", 0.45},
+		{"原表", "42", 0},
+		{"扩展库", "9,151", 0.45},
+	}
+	for _, tc := range checks {
+		rBtn, okL := tt.Find(tc.label)
+		rNum, okN := tt.Find(tc.count)
+		if !okL || !okN {
+			t.Fatalf("missing %s / %s", tc.label, tc.count)
+		}
+		lblMid := measureMid(img, rBtn.X+6, rBtn.Y+4, rNum.X-2, rBtn.Y+rBtn.H-4)
+		digMid := measureMid(img, rNum.X+rNum.W*tc.digitStart, rBtn.Y+4, rNum.X+rNum.W, rBtn.Y+rBtn.H-4)
+		if delta := math.Abs(digMid - lblMid); delta > 0.5 {
+			t.Errorf("%s (%s): digit visual midline %.2f differs from label midline %.2f by %.2f DIP (> 0.5)",
+				tc.label, tc.count, digMid, lblMid, delta)
+		}
 	}
 }

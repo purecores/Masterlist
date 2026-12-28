@@ -130,9 +130,10 @@ func (a *app) topNavBar() {
 	navLabelStyle := func(activeFn func() bool) s.Attr {
 		return s.Of(s.FontSize(12.5), s.LineHeight(1), s.FontWeight(navTabWeight(activeFn)), s.SingleLine(true))
 	}
-	// Optically align tabular digits to the exact horizontal visual centerline of 12.5px CJK labels.
+	// Optically align tabular digits (cap-height box, ignoring comma descenders) to the
+	// exact horizontal visual centerline of 12.5px CJK labels.
 	navCountStyle := func() s.Attr {
-		return s.Of(stMono, s.FontSize(11), s.FontWeight(500), s.LineHeight(1), s.PaddingBottom(0.6),
+		return s.Of(stMono, s.FontSize(11), s.FontWeight(500), s.LineHeight(1), s.PaddingTop(1.5),
 			s.TextColor(func() s.Color { return a.tk().TextFaint }), s.SingleLine(true))
 	}
 	navTab := func(label string, activeFn func() bool, onClick func(), body func()) ui.Element {

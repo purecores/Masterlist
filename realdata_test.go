@@ -176,9 +176,9 @@ func TestRealDataEndToEnd(t *testing.T) {
 		a.store = store
 		a.applyLoaded(eParts, eBooks, eSum, 0, "", "")
 		t.Logf("LOAD WITH ENRICHMENT: elapsed=%v enriched=%d/%d sapRisks=%d extLibrary=%d",
-			de3, enrichedCnt, len(eParts), riskCnt, len(a.extParts))
-		if enrichedCnt == 0 || len(a.extParts) == 0 {
-			t.Errorf("expected enriched Masterlist parts and extended library, got enriched=%d ext=%d", enrichedCnt, len(a.extParts))
+			de3, enrichedCnt, len(eParts), riskCnt, a.extCountSig.Peek())
+		if enrichedCnt == 0 || a.extCountSig.Peek() == 0 {
+			t.Errorf("expected enriched Masterlist parts and extended library, got enriched=%d ext=%d", enrichedCnt, a.extCountSig.Peek())
 		}
 		tt.Frame()
 	}

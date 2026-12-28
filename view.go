@@ -54,6 +54,7 @@ func (a *app) view() {
 	ui.Dialog(a.formOpenSig, a.formDialog)
 	ui.Dialog(a.settingsOpenSig, a.settingsDialog)
 	ui.Dialog(a.syncOpenSig, a.syncDialog)
+	ui.Dialog(a.pdfSyncOpenSig, a.pdfSyncDialog)
 	ui.Dialog(a.fileListOpenSig, a.fileListDialog)
 }
 
@@ -97,22 +98,18 @@ func (a *app) mainShell() {
 	a.attachLightFieldBackdrop(shell)
 }
 
-// topNavBar renders the single-line navigation bar with a framed recessed switcher
-// container (plus Liquid Glass active pills under ColorOS 17).
+// topNavBar renders the single-line navigation bar with a clean recessed switcher
+// and optically centerline-aligned labels and tabular counts.
 func (a *app) topNavBar() {
 	c := ui.Current()
 	navTabStyle := func(activeFn func() bool) s.Attr {
 		return s.Dynamic(func() s.Attr {
 			tk := a.tk()
 			if activeFn() {
-				bg := tk.SegThumb
-				if tk.UsesGlass && a.surfaceFrostSig.Get() {
-					bg = s.Transparent
-				}
 				return s.Of(
 					s.Height(26), s.Padding(0, 11), s.Gap(6), s.Radius(8), s.Align(s.Center),
-					s.Background(bg), s.TextColor(tk.Text),
-					s.Shadow(s.BoxShadow{Y: 1, Blur: 4, Color: tk.PaneShadow}),
+					s.Background(tk.SegThumb), s.TextColor(tk.Text),
+					s.Shadow(s.BoxShadow{Y: 1, Blur: 3, Color: tk.PaneShadow}),
 				)
 			}
 			return s.Of(
@@ -130,18 +127,16 @@ func (a *app) topNavBar() {
 			return 450
 		}
 	}
+	navLabelStyle := func(activeFn func() bool) s.Attr {
+		return s.Of(s.FontSize(12.5), s.LineHeight(1), s.FontWeight(navTabWeight(activeFn)), s.SingleLine(true))
+	}
+	// Optically align tabular digits to the exact horizontal visual centerline of 12.5px CJK labels.
+	navCountStyle := func() s.Attr {
+		return s.Of(stMono, s.FontSize(11), s.FontWeight(500), s.LineHeight(1), s.PaddingBottom(0.6),
+			s.TextColor(func() s.Color { return a.tk().TextFaint }), s.SingleLine(true))
+	}
 	navTab := func(label string, activeFn func() bool, onClick func(), body func()) ui.Element {
-		el := ui.ButtonBase().Label(label).OnClick(onClick).Style(navTabStyle(activeFn)).Children(body)
-		return el.MaterialFunc(func() ui.Material {
-			if !activeFn() {
-				return nil
-			}
-			tk := a.tk()
-			if !a.surfaceFrostSig.Get() || !tk.UsesGlass {
-				return nil
-			}
-			return a.activeGlassMaterial(tk)
-		})
+		return ui.ButtonBase().Label(label).OnClick(onClick).Style(navTabStyle(activeFn)).Children(body)
 	}
 
 	ui.Row().DragWindow().Style(
@@ -167,8 +162,8 @@ func (a *app) topNavBar() {
 				a.wbPopOpenSig.Set(false)
 				a.selectWorkbook(-1)
 			}, func() {
-				ui.Text("全部").Style(s.FontSize(12.5), s.FontWeight(navTabWeight(allActive)), s.SingleLine(true))
-				ui.Text(func() string { return formatInt(a.summarySig.Get().Total) }).Style(a.stMeta())
+				ui.Text("全部").Style(navLabelStyle(allActive))
+				ui.Text(func() string { return formatInt(a.summarySig.Get().Total) }).Style(navCountStyle())
 			})
 
 			wbActive := func() bool { return !a.bom.activeSig.Get() && a.workbookSelSig.Get() >= 0 }
@@ -182,15 +177,15 @@ func (a *app) topNavBar() {
 						return originalTableName(a.books[idx].SourceFile)
 					}
 					return "原表"
-				}).Style(s.FontSize(12.5), s.FontWeight(navTabWeight(wbActive)), s.SingleLine(true), s.MaxWidth(180))
+				}).Style(navLabelStyle(wbActive), s.MaxWidth(180))
 				ui.Text(func() string {
 					if idx := a.workbookSelSig.Get(); idx >= 0 && idx < len(a.books) {
 						return formatInt(a.books[idx].Count)
 					}
 					return formatInt(len(a.booksSig.Get()))
-				}).Style(a.stMeta())
+				}).Style(navCountStyle())
 				if ic := icon("chevron-down"); ic != nil {
-					ui.Icon(ic).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
+					ui.Icon(ic).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 				}
 			})
 			ui.Popover(wbBtn, a.wbPopOpenSig, a.workbookPopover, ui.Placement{Side: ui.SideBottom, Align: s.Center, Offset: 6})
@@ -202,19 +197,8 @@ func (a *app) topNavBar() {
 					a.wbPopOpenSig.Set(false)
 					a.selectWorkbook(extWorkbookSel)
 				}, func() {
-					ui.Text("扩展库").Style(s.FontSize(12.5), s.FontWeight(navTabWeight(extActive)), s.SingleLine(true))
-					ui.Text(func() string { return formatInt(a.extCountSig.Get()) }).Style(a.stMeta())
-				})
-			})
-
-			pdfActive := func() bool { return a.fileListOpenSig.Get() }
-			navTab("手册", pdfActive, func() {
-				a.wbPopOpenSig.Set(false)
-				a.openFileList()
-			}, func() {
-				ui.Text("手册").Style(s.FontSize(12.5), s.FontWeight(navTabWeight(pdfActive)), s.SingleLine(true))
-				ui.Show(func() bool { _ = a.pdfVerSig.Get(); return a.pdfScanner.Count() > 0 }, func() {
-					ui.Text(func() string { _ = a.pdfVerSig.Get(); return formatInt(a.pdfScanner.Count()) }).Style(a.stMeta())
+					ui.Text("扩展库").Style(navLabelStyle(extActive))
+					ui.Text(func() string { return formatInt(a.extCountSig.Get()) }).Style(navCountStyle())
 				})
 			})
 
@@ -222,7 +206,7 @@ func (a *app) topNavBar() {
 			navTab("BOM 对比", bomActive, func() {
 				a.openBomWorkspace()
 			}, func() {
-				ui.Text("BOM 对比").Style(s.FontSize(12.5), s.FontWeight(navTabWeight(bomActive)), s.SingleLine(true))
+				ui.Text("BOM 对比").Style(navLabelStyle(bomActive))
 				ui.Show(a.bom.hasDataSig.Get, func() {
 					ui.Text(func() string {
 						_ = a.bom.verSig.Get()
@@ -230,7 +214,7 @@ func (a *app) topNavBar() {
 							return formatInt(a.bom.comparison.Summary.CoreDiffCount)
 						}
 						return ""
-					}).Style(a.stMeta())
+					}).Style(navCountStyle())
 				})
 			})
 		}, s.Padding(3), s.Gap(2), s.Radius(11), s.Align(s.Center),

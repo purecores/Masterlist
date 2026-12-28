@@ -57,8 +57,7 @@ func makeBenchPDFScanner(b *testing.B, n int) *PDFScanner {
 	}
 	s := NewPDFScanner(b.TempDir(), nil)
 	s.files = files
-	s.nameLower = lowerNames(files)
-	s.grams = buildTrigramIndex(s.nameLower)
+	s.rebuildIndexLocked()
 	s.haveIndex = true
 	return s
 }

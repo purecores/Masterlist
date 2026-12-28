@@ -53,12 +53,6 @@ type Part struct {
 	UpdatedAt     string
 	Duplicate     int
 	Enrich        *PartEnrichment
-
-	bhsLower, nameLower, descCNLower, descENLower, mfrLower, specLower, orderLower string
-	catLower, catNameLower, searchBlob                                             string
-	bhsNorm, orderNorm, specNorm, alnumBlob                                        string
-	words                                                                          []string
-	prepared                                                                       bool
 }
 
 func normalizeAlnum(s string) string {
@@ -74,59 +68,7 @@ func normalizeAlnum(s string) string {
 	return b.String()
 }
 
-func extractASCIIWords(s string) []string {
-	var out []string
-	start := -1
-	for i := range len(s) {
-		c := s[i]
-		alnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-		if alnum {
-			if start < 0 {
-				start = i
-			}
-		} else if start >= 0 {
-			if i-start >= 3 {
-				out = append(out, s[start:i])
-			}
-			start = -1
-		}
-	}
-	if start >= 0 && len(s)-start >= 3 {
-		out = append(out, s[start:])
-	}
-	return out
-}
-
-func (p *Part) prepare() {
-	if p.prepared {
-		return
-	}
-	p.bhsLower = strings.ToLower(p.BHSNo)
-	p.nameLower = strings.ToLower(p.Name())
-	p.descCNLower = strings.ToLower(p.DescriptionCN)
-	p.descENLower = strings.ToLower(p.DescriptionEN)
-	p.mfrLower = strings.ToLower(p.Manufacturer)
-	p.specLower = strings.ToLower(p.Spec)
-	p.orderLower = strings.ToLower(p.OrderNo)
-	p.catLower = strings.ToLower(p.Category)
-	p.catNameLower = strings.ToLower(categoryName(p.Category))
-	if p.SearchText != "" {
-		p.searchBlob = p.SearchText
-	} else {
-		p.searchBlob = partSearchText(p)
-	}
-	if e := p.Enrich; e != nil {
-		if extra := enrichmentSearchText(e); extra != "" {
-			p.searchBlob += " " + extra
-		}
-	}
-	p.bhsNorm = normalizeAlnum(p.bhsLower)
-	p.orderNorm = normalizeAlnum(p.orderLower)
-	p.specNorm = normalizeAlnum(p.specLower)
-	p.alnumBlob = normalizeAlnum(p.searchBlob)
-	p.words = extractASCIIWords(p.searchBlob)
-	p.prepared = true
-}
+func (p *Part) prepare() {}
 
 func (p *Part) Name() string {
 	if p.DescriptionCN != "" {
@@ -189,6 +131,21 @@ func (s *Store) Enrichments() map[string]*PartEnrichment {
 	return s.lastEnrich
 }
 
+func (s *Store) TakeEnrichments() map[string]*PartEnrichment {
+	if s == nil {
+		return nil
+	}
+	m := s.lastEnrich
+	s.lastEnrich = nil
+	return m
+}
+
+func (s *Store) ShrinkMemory(ctx context.Context) {
+	if s != nil && s.db != nil {
+		_, _ = s.db.Execute(ctx, "PRAGMA shrink_memory")
+	}
+}
+
 func OpenStore(ctx context.Context, path string) (*Store, error) {
 	db, err := sqlite.Open(ctx, path, sqlite.OpenOptions{})
 	if err != nil {
@@ -196,7 +153,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	}
 	for _, pragma := range []string{
 		"PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL",
-		"PRAGMA temp_store=MEMORY", "PRAGMA cache_size=-32000",
+		"PRAGMA temp_store=FILE", "PRAGMA cache_size=-512", "PRAGMA mmap_size=0",
 	} {
 		_, _ = db.Execute(ctx, pragma)
 	}
@@ -212,57 +169,80 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) LoadAll(ctx context.Context) ([]*Part, []WorkbookInfo, Summary, error) {
-	rows, err := s.db.Query(ctx, `SELECT id,bhs_no,description_cn,description_en,spec,manufacturer,order_no,category,subcategory,unit,dispo,cert,machine,import_flag,remark,datasheet,price,spare_level,active_flag,slob,safety_stock,protocol_stock,stock,moq,delivery,alternate_no,related_part,cn_part_no,dongan_part_no,s_part_no,status,origin,search_text,extra_json,source_file,source_sheet,source_row,created_at,updated_at FROM parts ORDER BY id`)
-	if err != nil {
-		return nil, nil, Summary{}, err
-	}
-	parts := make([]*Part, 0, len(rows.Values))
-	byBHS := make(map[string]int, len(rows.Values))
+	intern := newStringInterner(512)
+	// Load only enrichments matching Masterlist parts at startup; extended-only EPLAN/SAP
+	// records stay in SQLite and load lazily on demand (saves ~12 MB live Go heap at startup).
+	enrichMap, _ := s.loadMatchedEnrichmentsInterned(ctx, intern)
+	s.lastEnrich = enrichMap
+
+	var parts []*Part
+	byBHS := make(map[string]int, 4096)
 	type sk struct{ file, sheet string }
 	sheetCounts := make(map[sk]int, 64)
 
-	enrichMap, _ := s.LoadEnrichments(ctx)
-	s.lastEnrich = enrichMap
-
-	for _, v := range rows.Values {
-		p := &Part{
-			ID: asInt(v, 0), BHSNo: asStr(v, 1), DescriptionCN: asStr(v, 2), DescriptionEN: asStr(v, 3),
-			Spec: asStr(v, 4), Manufacturer: asStr(v, 5), OrderNo: asStr(v, 6), Category: asStr(v, 7),
-			Subcategory: asStr(v, 8), Unit: asStr(v, 9), Dispo: asStr(v, 10), Cert: asStr(v, 11),
-			Machine: asStr(v, 12), ImportFlag: asStr(v, 13), Remark: asStr(v, 14), Datasheet: asStr(v, 15),
-			Price: asStr(v, 16), SpareLevel: asStr(v, 17), ActiveFlag: asStr(v, 18), SLOB: asStr(v, 19),
-			SafetyStock: asStr(v, 20), ProtocolStock: asStr(v, 21), Stock: asStr(v, 22), MOQ: asStr(v, 23),
-			Delivery: asStr(v, 24), AlternateNo: asStr(v, 25), RelatedPart: asStr(v, 26), CNPartNo: asStr(v, 27),
-			DonganPartNo: asStr(v, 28), SPartNo: asStr(v, 29), Status: asStr(v, 30), Origin: asStr(v, 31),
-			SearchText: asStr(v, 32), ExtraJSON: asStr(v, 33), SourceFile: asStr(v, 34), SourceSheet: asStr(v, 35),
-			SourceRow: asInt(v, 36), CreatedAt: asStr(v, 37), UpdatedAt: asStr(v, 38),
+	const pageSize = 1000
+	var lastID int64 = -1
+	for {
+		rows, err := s.db.Query(ctx,
+			`SELECT id,bhs_no,description_cn,description_en,spec,manufacturer,order_no,category,subcategory,unit,dispo,cert,machine,import_flag,remark,datasheet,price,spare_level,active_flag,slob,safety_stock,protocol_stock,stock,moq,delivery,alternate_no,related_part,cn_part_no,dongan_part_no,s_part_no,status,origin,search_text,extra_json,source_file,source_sheet,source_row,created_at,updated_at FROM parts WHERE id > ? ORDER BY id LIMIT ?`,
+			lastID, pageSize)
+		if err != nil {
+			return nil, nil, Summary{}, err
 		}
-		p.Discontinued = strings.Contains(p.ExtraJSON, `"discontinued":true`)
-		if rawMfr := strings.TrimSpace(p.Manufacturer); rawMfr != "" {
-			if norm := normalizeBrand(rawMfr); norm != "" && norm != rawMfr {
-				// Preserve original raw brand text in SearchText so Chinese aliases remain searchable.
-				if p.SearchText == "" {
-					p.SearchText = partSearchText(p)
-				} else if !strings.Contains(strings.ToLower(p.SearchText), strings.ToLower(rawMfr)) {
-					p.SearchText += " " + strings.ToLower(rawMfr)
-				}
-				p.Manufacturer = norm
-				if !strings.Contains(strings.ToLower(p.SearchText), strings.ToLower(norm)) {
-					p.SearchText += " " + strings.ToLower(norm)
+		if len(rows.Values) == 0 {
+			break
+		}
+		if parts == nil {
+			parts = make([]*Part, 0, len(rows.Values))
+		}
+		for _, v := range rows.Values {
+			id := asInt(v, 0)
+			lastID = id
+			extraJSON := asStr(v, 33)
+			p := &Part{
+				ID: id, BHSNo: cloneStr(asStr(v, 1)), DescriptionCN: cloneStr(asStr(v, 2)), DescriptionEN: cloneStr(asStr(v, 3)),
+				Spec: cloneStr(asStr(v, 4)), Manufacturer: intern.Intern(asStr(v, 5)), OrderNo: cloneStr(asStr(v, 6)),
+				Category: intern.Intern(asStr(v, 7)), Subcategory: intern.Intern(asStr(v, 8)), Unit: intern.Intern(asStr(v, 9)),
+				Dispo: intern.Intern(asStr(v, 10)), Cert: intern.Intern(asStr(v, 11)), Machine: intern.Intern(asStr(v, 12)),
+				ImportFlag: intern.Intern(asStr(v, 13)), Remark: cloneStr(asStr(v, 14)), Datasheet: cloneStr(asStr(v, 15)),
+				Price: cloneStr(asStr(v, 16)), SpareLevel: intern.Intern(asStr(v, 17)), ActiveFlag: intern.Intern(asStr(v, 18)),
+				SLOB: intern.Intern(asStr(v, 19)), SafetyStock: intern.Intern(asStr(v, 20)), ProtocolStock: intern.Intern(asStr(v, 21)),
+				Stock: intern.Intern(asStr(v, 22)), MOQ: intern.Intern(asStr(v, 23)), Delivery: intern.Intern(asStr(v, 24)),
+				AlternateNo: cloneStr(asStr(v, 25)), RelatedPart: cloneStr(asStr(v, 26)), CNPartNo: cloneStr(asStr(v, 27)),
+				DonganPartNo: cloneStr(asStr(v, 28)), SPartNo: cloneStr(asStr(v, 29)), Status: intern.Intern(asStr(v, 30)),
+				Origin: intern.Intern(asStr(v, 31)), SearchText: cloneStr(asStr(v, 32)),
+				SourceFile: intern.Intern(asStr(v, 34)), SourceSheet: intern.Intern(asStr(v, 35)),
+				SourceRow: asInt(v, 36), CreatedAt: intern.Intern(asStr(v, 37)), UpdatedAt: intern.Intern(asStr(v, 38)),
+			}
+			p.Discontinued = strings.Contains(extraJSON, `"discontinued":true`)
+			if rawMfr := strings.TrimSpace(p.Manufacturer); rawMfr != "" {
+				if norm := normalizeBrand(rawMfr); norm != "" && norm != rawMfr {
+					if p.SearchText == "" {
+						p.SearchText = partSearchText(p)
+					} else if !foldContains(p.SearchText, strings.ToLower(rawMfr)) {
+						p.SearchText += " " + strings.ToLower(rawMfr)
+					}
+					p.Manufacturer = intern.Intern(norm)
+					if !foldContains(p.SearchText, strings.ToLower(norm)) {
+						p.SearchText += " " + strings.ToLower(norm)
+					}
 				}
 			}
+			if e := enrichMap[p.BHSNo]; e != nil {
+				applyEnrichment(p, e)
+				p.Manufacturer = intern.Intern(p.Manufacturer)
+				p.SpareLevel = intern.Intern(p.SpareLevel)
+			}
+			parts = append(parts, p)
+			if p.BHSNo != "" {
+				byBHS[p.BHSNo]++
+			}
+			if p.SourceFile != "" {
+				sheetCounts[sk{p.SourceFile, p.SourceSheet}]++
+			}
 		}
-		if e := enrichMap[p.BHSNo]; e != nil {
-			applyEnrichment(p, e)
-		} else {
-			p.prepare()
-		}
-		parts = append(parts, p)
-		if p.BHSNo != "" {
-			byBHS[p.BHSNo]++
-		}
-		if p.SourceFile != "" {
-			sheetCounts[sk{p.SourceFile, p.SourceSheet}]++
+		if len(rows.Values) < pageSize {
+			break
 		}
 	}
 	for _, p := range parts {
@@ -276,7 +256,7 @@ func (s *Store) LoadAll(ctx context.Context) ([]*Part, []WorkbookInfo, Summary, 
 	byFile := make(map[string]*WorkbookInfo, 32)
 	order := make([]string, 0, 32)
 	for _, v := range ssRows.Values {
-		cat, file, sheet := asStr(v, 0), asStr(v, 1), asStr(v, 2)
+		cat, file, sheet := intern.Intern(asStr(v, 0)), intern.Intern(asStr(v, 1)), intern.Intern(asStr(v, 2))
 		wb := byFile[file]
 		if wb == nil {
 			wb = &WorkbookInfo{Category: cat, SourceFile: file}
@@ -292,7 +272,7 @@ func (s *Store) LoadAll(ctx context.Context) ([]*Part, []WorkbookInfo, Summary, 
 		workbooks = append(workbooks, *byFile[f])
 	}
 	slices.SortFunc(workbooks, func(a, b WorkbookInfo) int {
-		return strings.Compare(strings.ToLower(a.Category), strings.ToLower(b.Category))
+		return compareFold(a.Category, b.Category)
 	})
 
 	metaRows, err := s.db.Query(ctx, "SELECT key,value FROM meta")
@@ -303,6 +283,7 @@ func (s *Store) LoadAll(ctx context.Context) ([]*Part, []WorkbookInfo, Summary, 
 	for _, v := range metaRows.Values {
 		meta[asStr(v, 0)] = asStr(v, 1)
 	}
+	s.ShrinkMemory(ctx)
 	return parts, workbooks, summarize(parts, workbooks, meta), nil
 }
 

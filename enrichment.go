@@ -399,25 +399,153 @@ func asFloat(v []any, i int) float64 {
 	return 0
 }
 
-func (s *Store) LoadEnrichments(ctx context.Context) (map[string]*PartEnrichment, error) {
-	rows, err := s.db.Query(ctx, `SELECT bhs_no,eplan_group,eplan_product,eplan_mfr,eplan_type,eplan_order,eplan_desc1,eplan_desc2,eplan_desc3,eplan_tech,eplan_image,eplan_smacro,eplan_gmacro,eplan_width,eplan_height,eplan_depth,sap_plant,sap_desc,sap_spare,sap_price,sap_old_no,sap_followup,sap_status,sap_proc_type,sap_mfr,sap_dims FROM enrichment`)
-	if err != nil {
-		return nil, err
+func (s *Store) loadMatchedEnrichmentsInterned(ctx context.Context, intern *stringInterner) (map[string]*PartEnrichment, error) {
+	out := make(map[string]*PartEnrichment, 4096)
+	const pageSize = 1000
+	lastBHS := ""
+	for {
+		rows, err := s.db.Query(ctx,
+			`SELECT e.bhs_no,e.eplan_group,e.eplan_product,e.eplan_mfr,e.eplan_type,e.eplan_order,e.eplan_desc1,e.eplan_desc2,e.eplan_desc3,e.eplan_tech,e.sap_plant,e.sap_desc,e.sap_spare,e.sap_price,e.sap_old_no,e.sap_followup,e.sap_status,e.sap_proc_type,e.sap_mfr,e.sap_dims
+			 FROM enrichment e
+			 WHERE e.bhs_no > ? AND EXISTS (SELECT 1 FROM parts p WHERE p.bhs_no = e.bhs_no)
+			 ORDER BY e.bhs_no LIMIT ?`,
+			lastBHS, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(rows.Values) == 0 {
+			break
+		}
+		for _, v := range rows.Values {
+			bhs := cloneStr(asStr(v, 0))
+			if bhs == "" {
+				continue
+			}
+			lastBHS = bhs
+			out[bhs] = decodeEnrichmentRow(v, bhs, intern)
+		}
+		if len(rows.Values) < pageSize {
+			break
+		}
 	}
-	out := make(map[string]*PartEnrichment, len(rows.Values))
+	return out, nil
+}
+
+// LookupEnrichment fetches one EPLAN/SAP enrichment record directly from SQLite on demand.
+func (s *Store) LookupEnrichment(ctx context.Context, bhs string) *PartEnrichment {
+	if s == nil || s.db == nil || strings.TrimSpace(bhs) == "" {
+		return nil
+	}
+	rows, err := s.db.Query(ctx,
+		`SELECT bhs_no,eplan_group,eplan_product,eplan_mfr,eplan_type,eplan_order,eplan_desc1,eplan_desc2,eplan_desc3,eplan_tech,sap_plant,sap_desc,sap_spare,sap_price,sap_old_no,sap_followup,sap_status,sap_proc_type,sap_mfr,sap_dims FROM enrichment WHERE bhs_no = ? LIMIT 1`,
+		strings.TrimSpace(bhs))
+	if err != nil || len(rows.Values) == 0 {
+		return nil
+	}
+	return decodeEnrichmentRow(rows.Values[0], cloneStr(asStr(rows.Values[0], 0)), newStringInterner(16))
+}
+
+// ExtendedLibrarySummary computes the virtual EPLAN/SAP extended library counts directly in SQLite
+// with ~0 bytes of Go heap overhead so startup never has to materialize 9,000+ virtual Parts.
+func (s *Store) ExtendedLibrarySummary(ctx context.Context, masterParts []*Part) (int, WorkbookInfo) {
+	if s == nil || s.db == nil {
+		return 0, WorkbookInfo{}
+	}
+	existing := make(map[string]struct{}, len(masterParts))
+	for _, p := range masterParts {
+		if p.BHSNo != "" {
+			existing[strings.ToLower(p.BHSNo)] = struct{}{}
+		}
+	}
+	rows, err := s.db.Query(ctx, `SELECT bhs_no, eplan_group FROM enrichment`)
+	if err != nil {
+		return 0, WorkbookInfo{}
+	}
+	commonCnt, uncommonCnt := 0, 0
 	for _, v := range rows.Values {
 		bhs := asStr(v, 0)
-		if bhs == "" {
+		if bhs == "" || isPureLetterBHS(bhs) {
 			continue
 		}
-		out[bhs] = &PartEnrichment{
-			BHSNo: bhs, EplanGroup: asStr(v, 1), EplanProduct: asStr(v, 2), EplanMfr: asStr(v, 3),
-			EplanType: asStr(v, 4), EplanOrder: asStr(v, 5), EplanDesc1: asStr(v, 6), EplanDesc2: asStr(v, 7),
-			EplanDesc3: asStr(v, 8), EplanTech: asStr(v, 9), EplanImage: asStr(v, 10), EplanSMacro: asStr(v, 11),
-			EplanGMacro: asStr(v, 12), EplanWidth: asFloat(v, 13), EplanHeight: asFloat(v, 14), EplanDepth: asFloat(v, 15),
-			SAPPlant: asStr(v, 16), SAPDesc: asStr(v, 17), SAPSpare: asStr(v, 18), SAPPrice: asFloat(v, 19),
-			SAPOldNo: asStr(v, 20), SAPFollowUp: asStr(v, 21), SAPStatus: asStr(v, 22), SAPProcType: asStr(v, 23),
-			SAPMfr: asStr(v, 24), SAPDims: asStr(v, 25),
+		if _, ok := existing[strings.ToLower(bhs)]; ok {
+			continue
+		}
+		if strings.EqualFold(asStr(v, 1), "common") {
+			commonCnt++
+		} else {
+			uncommonCnt++
+		}
+	}
+	total := commonCnt + uncommonCnt
+	if total == 0 {
+		return 0, WorkbookInfo{}
+	}
+	wb := WorkbookInfo{Category: "EPLAN / SAP 扩展库", SourceFile: virtualEplanSAPFile, Count: total}
+	if commonCnt > 0 {
+		wb.Sheets = append(wb.Sheets, SheetInfo{Name: extSheetCommon, Count: commonCnt})
+	}
+	if uncommonCnt > 0 {
+		wb.Sheets = append(wb.Sheets, SheetInfo{Name: extSheetUncommon, Count: uncommonCnt})
+	}
+	return total, wb
+}
+
+// LoadExtendedParts materializes virtual extended Parts directly from SQLite on demand.
+func (s *Store) LoadExtendedParts(ctx context.Context, masterParts []*Part) ([]*Part, WorkbookInfo) {
+	if s == nil || s.db == nil {
+		return nil, WorkbookInfo{}
+	}
+	intern := newStringInterner(512)
+	allEnrich, err := s.loadEnrichmentsInterned(ctx, intern)
+	if err != nil || len(allEnrich) == 0 {
+		return nil, WorkbookInfo{}
+	}
+	parts, wb := buildExtendedParts(masterParts, allEnrich)
+	s.ShrinkMemory(ctx)
+	return parts, wb
+}
+
+func decodeEnrichmentRow(v []any, bhs string, intern *stringInterner) *PartEnrichment {
+	return &PartEnrichment{
+		BHSNo: bhs, EplanGroup: intern.Intern(asStr(v, 1)), EplanProduct: intern.Intern(asStr(v, 2)),
+		EplanMfr: intern.Intern(asStr(v, 3)), EplanType: cloneStr(asStr(v, 4)), EplanOrder: cloneStr(asStr(v, 5)),
+		EplanDesc1: intern.Intern(asStr(v, 6)), EplanDesc2: cloneStr(asStr(v, 7)), EplanDesc3: cloneStr(asStr(v, 8)),
+		EplanTech: cloneStr(asStr(v, 9)), SAPPlant: intern.Intern(asStr(v, 10)), SAPDesc: cloneStr(asStr(v, 11)),
+		SAPSpare: intern.Intern(asStr(v, 12)), SAPPrice: asFloat(v, 13), SAPOldNo: cloneStr(asStr(v, 14)),
+		SAPFollowUp: cloneStr(asStr(v, 15)), SAPStatus: intern.Intern(asStr(v, 16)), SAPProcType: intern.Intern(asStr(v, 17)),
+		SAPMfr: intern.Intern(asStr(v, 18)), SAPDims: cloneStr(asStr(v, 19)),
+	}
+}
+
+func (s *Store) LoadEnrichments(ctx context.Context) (map[string]*PartEnrichment, error) {
+	return s.loadEnrichmentsInterned(ctx, newStringInterner(512))
+}
+
+func (s *Store) loadEnrichmentsInterned(ctx context.Context, intern *stringInterner) (map[string]*PartEnrichment, error) {
+	out := make(map[string]*PartEnrichment, 4096)
+	const pageSize = 1000
+	lastBHS := ""
+	for {
+		// Skip ignored columns (image/macros/W/H/D) and page 1,000 rows at a time to avoid transient FFI spikes.
+		rows, err := s.db.Query(ctx,
+			`SELECT bhs_no,eplan_group,eplan_product,eplan_mfr,eplan_type,eplan_order,eplan_desc1,eplan_desc2,eplan_desc3,eplan_tech,sap_plant,sap_desc,sap_spare,sap_price,sap_old_no,sap_followup,sap_status,sap_proc_type,sap_mfr,sap_dims FROM enrichment WHERE bhs_no > ? ORDER BY bhs_no LIMIT ?`,
+			lastBHS, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(rows.Values) == 0 {
+			break
+		}
+		for _, v := range rows.Values {
+			bhs := cloneStr(asStr(v, 0))
+			if bhs == "" {
+				continue
+			}
+			lastBHS = bhs
+			out[bhs] = decodeEnrichmentRow(v, bhs, intern)
+		}
+		if len(rows.Values) < pageSize {
+			break
 		}
 	}
 	return out, nil
@@ -451,8 +579,6 @@ func applyEnrichment(p *Part, e *PartEnrichment) {
 	if strings.TrimSpace(p.AlternateNo) == "" && e.SAPOldNo != "" {
 		p.AlternateNo = e.SAPOldNo
 	}
-	p.prepared = false
-	p.prepare()
 }
 
 // buildExtendedParts builds virtual read-only Part records for EPLAN/SAP
@@ -474,6 +600,7 @@ func buildExtendedParts(masterParts []*Part, enrichments map[string]*PartEnrichm
 		}
 	}
 	slices.Sort(keys)
+	intern := newStringInterner(256)
 	out := make([]*Part, 0, len(keys))
 	commonCnt, uncommonCnt := 0, 0
 	for i, bhs := range keys {
@@ -495,14 +622,14 @@ func buildExtendedParts(masterParts []*Part, enrichments map[string]*PartEnrichm
 		p := &Part{
 			ID:            -int64(i + 1),
 			BHSNo:         e.BHSNo,
-			DescriptionEN: valueOr(e.EplanHeading(), e.SAPCleanDesc()),
+			DescriptionEN: intern.Intern(valueOr(e.EplanHeading(), e.SAPCleanDesc())),
 			Spec:          valueOr(e.EplanType, valueOr(e.EplanAllTech(), e.SAPDims)),
-			Manufacturer:  normalizeBrand(valueOr(e.EplanMfr, e.SAPMfr)),
+			Manufacturer:  intern.Intern(normalizeBrand(valueOr(e.EplanMfr, e.SAPMfr))),
 			OrderNo:       e.EplanOrder,
 			Category:      "EPLAN / SAP 扩展库",
 			Subcategory:   sheet,
 			Price:         e.SAPPriceText(),
-			SpareLevel:    sapSpareGrade(e.SAPSpare),
+			SpareLevel:    intern.Intern(sapSpareGrade(e.SAPSpare)),
 			AlternateNo:   e.SAPOldNo,
 			RelatedPart:   e.ValidFollowUp(),
 			Status:        status,
@@ -512,7 +639,6 @@ func buildExtendedParts(masterParts []*Part, enrichments map[string]*PartEnrichm
 			Discontinued:  e.IsSAPBlocked(),
 			Enrich:        e,
 		}
-		p.prepare()
 		out = append(out, p)
 	}
 	wb := WorkbookInfo{

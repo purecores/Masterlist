@@ -4,19 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
-
-func (a *app) activeGlassMaterial(tk ThemeTokens) ui.Material {
-	return glass.Glass{
-		Style:       glass.Regular,
-		Clarity:     tk.GlassClarity,
-		Tint:        tk.GlassTint,
-		Interactive: true,
-	}
-}
 
 func (a *app) masterColumn() {
 	vcol(func() {

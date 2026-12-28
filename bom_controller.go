@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -135,10 +136,12 @@ func newBomWorkspace() *bomWorkspace {
 	}
 }
 
-// masterCatalogAdapter bridges Masterlist's live parts & EPLAN/SAP enrichments into bomdiff.CatalogLookup.
+// masterCatalogAdapter bridges Masterlist's live parts & SQLite EPLAN/SAP enrichments into bomdiff.CatalogLookup.
 type masterCatalogAdapter struct {
 	partsByNo map[string]*Part
 	enrichMap map[string]*PartEnrichment
+	store     *Store
+	sqlCache  map[string]*PartEnrichment
 }
 
 func (a *app) newBomCatalogAdapter() bomdiff.CatalogLookup {
@@ -154,7 +157,7 @@ func (a *app) newBomCatalogAdapter() bomdiff.CatalogLookup {
 			byNo[k] = p
 		}
 	}
-	return &masterCatalogAdapter{partsByNo: byNo, enrichMap: a.enrichMap}
+	return &masterCatalogAdapter{partsByNo: byNo, enrichMap: a.enrichMap, store: a.store, sqlCache: make(map[string]*PartEnrichment)}
 }
 
 func (m *masterCatalogAdapter) Lookup(code string) (bomdiff.CatalogPart, bool) {
@@ -164,6 +167,17 @@ func (m *masterCatalogAdapter) Lookup(code string) (bomdiff.CatalogPart, bool) {
 	}
 	p := m.partsByNo[k]
 	en := m.enrichMap[k]
+	if en == nil && p != nil && p.Enrich != nil {
+		en = p.Enrich
+	}
+	if en == nil && m.store != nil {
+		if cached, seen := m.sqlCache[k]; seen {
+			en = cached
+		} else {
+			en = m.store.LookupEnrichment(context.Background(), k)
+			m.sqlCache[k] = en
+		}
+	}
 	if p == nil && en == nil {
 		return bomdiff.CatalogPart{}, false
 	}
@@ -211,6 +225,7 @@ func (a *app) openBomWorkspace() {
 func (a *app) closeBomWorkspace() {
 	if a.bom.activeSig.Peek() {
 		a.bom.activeSig.Set(false)
+		go trimProcessMemory()
 	}
 }
 
@@ -613,11 +628,15 @@ func (a *app) bomSelectedPart() *Part {
 			return p
 		}
 	}
+	en := a.enrichMap[comp]
+	if en == nil && a.store != nil {
+		en = a.store.LookupEnrichment(context.Background(), comp)
+	}
 	p := &Part{
 		BHSNo:  comp,
 		Status: "active",
 		Origin: "bom_transient",
-		Enrich: a.enrichMap[comp],
+		Enrich: en,
 	}
 	if dr := a.bom.diffByComp[comp]; dr != nil {
 		p.DescriptionEN = dr.Description

@@ -20,6 +20,7 @@ const (
 	defaultMasterlistPath         = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.2_Master list-总表`
 	defaultDatasheetA             = `D:\Knowledge\MM01\Datasheet`
 	defaultDatasheetB             = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.1_Data sheet`
+	defaultPDFNewPartsPath        = `W:\TD\1_部门资料 Section\TE\2.1_E Parts Database\2.1.1_Data sheet\NEW PARTS`
 	uiRadius              float32 = 8
 	uiFont                        = "Inter, Noto Sans SC, Segoe UI Variable, Microsoft YaHei UI, sans-serif"
 	monoFont                      = "Maple Mono, JetBrains Mono, Consolas, monospace"
@@ -39,6 +40,8 @@ type Config struct {
 	ManufacturerFilter    string   `json:"manufacturer_filter"`
 	DatasheetOnly         bool     `json:"datasheet_only"`
 	PDFIndexMaxAgeMinutes int      `json:"pdf_index_max_age_minutes"`
+	PDFAutoSyncHours      int      `json:"pdf_auto_sync_hours"`
+	PDFNewPartsPath       string   `json:"pdf_new_parts_path"`
 	DetailPinned          bool     `json:"detail_pinned"`
 	OpenExcelPassword     bool     `json:"open_excel_password"`
 	ExcelPassword         string   `json:"excel_password"`
@@ -56,9 +59,12 @@ type Config struct {
 
 func defaultConfig() Config {
 	return Config{
-		DatasheetPaths:  []string{defaultDatasheetA, defaultDatasheetB},
-		MasterlistPaths: []string{defaultMasterlistPath},
-		Theme:           "auto", ColorTheme: defaultColorThemeID,
+		DatasheetPaths:        []string{defaultDatasheetA, defaultDatasheetB},
+		MasterlistPaths:       []string{defaultMasterlistPath},
+		PDFNewPartsPath:       defaultPDFNewPartsPath,
+		PDFAutoSyncHours:      24,
+		PDFIndexMaxAgeMinutes: 24 * 60,
+		Theme:                 "auto", ColorTheme: defaultColorThemeID,
 		SurfaceStyle: "frost", ListDensity: "compact",
 		TrayEnabled: true, CloseToTray: true,
 		SortMode: SortBHS, SortDesc: true, DetailPinned: true, AutoSyncMinutes: 60, FontScale: 1.0,
@@ -94,6 +100,9 @@ func loadConfig(exeDir string) Config {
 	cfg.ExcelPassword = strings.TrimSpace(loaded.ExcelPassword)
 	cfg.AutoSyncMinutes = max(loaded.AutoSyncMinutes, 0)
 	cfg.PDFIndexMaxAgeMinutes = max(loaded.PDFIndexMaxAgeMinutes, 0)
+	if p := cleanPathEntry(loaded.PDFNewPartsPath); p != "" {
+		cfg.PDFNewPartsPath = p
+	}
 	if loaded.FontScale >= 0.8 && loaded.FontScale <= 1.5 {
 		cfg.FontScale = loaded.FontScale
 	}
@@ -114,6 +123,12 @@ func loadConfig(exeDir string) Config {
 	}
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(data, &raw) == nil {
+		if v, ok := raw["pdf_auto_sync_hours"]; ok {
+			var h int
+			if json.Unmarshal(v, &h) == nil {
+				cfg.PDFAutoSyncHours = max(h, 0)
+			}
+		}
 		for k, dst := range map[string]*bool{
 			"sort_desc": &cfg.SortDesc, "tray_enabled": &cfg.TrayEnabled, "close_to_tray": &cfg.CloseToTray,
 			"read_only_pdf": &cfg.ReadOnlyPDF, "datasheet_only": &cfg.DatasheetOnly,

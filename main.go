@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -22,9 +23,6 @@ import (
 
 //go:embed data/masterlist.db
 var seedDatabase []byte
-
-//go:embed assets/mygo-sqlite3.dll
-var embeddedSQLiteDLL []byte
 
 //go:embed assets/fonts/*.ttf
 var embeddedFonts embed.FS
@@ -41,7 +39,6 @@ var appIconBytes []byte
 var (
 	iconMu        sync.RWMutex
 	icons         = map[string]*ui.SVG{}
-	appIconBitmap *ui.Bitmap
 	trayIconBytes []byte
 )
 
@@ -49,7 +46,6 @@ func init() {
 	if len(appIconBytes) == 0 {
 		return
 	}
-	appIconBitmap, _ = ui.DecodeBitmap(appIconBytes)
 	if img, err := png.Decode(bytes.NewReader(appIconBytes)); err == nil {
 		// Slightly trim outer safe margin for the tiny Windows notification tray so the
 		// icon reads at full QQ-like visual weight at 16px/24px/32px across 100%-200% DPI.
@@ -127,6 +123,10 @@ func registerAppFonts(exeDir string) {
 }
 
 func main() {
+	// Keep Go heap tight and aggressively return unused memory spans to Windows.
+	debug.SetGCPercent(20)
+	debug.SetMemoryLimit(48 << 20)
+
 	dbFlag := flag.String("db", "", "existing SQLite database to open")
 	queryFlag := flag.String("query", "", "initial search query")
 	settingsFlag := flag.Bool("settings", false, "open settings modal on launch")
@@ -140,13 +140,6 @@ func main() {
 	initHeadingDict(exeDir)
 	LoadExternalThemes(exeDir)
 	mygo.App.SetPath(mygo.PathUserData, exeDir)
-	dllPath := filepath.Join(exeDir, "mygo-sqlite3.dll")
-	if fi, err := os.Stat(dllPath); (errors.Is(err, os.ErrNotExist) || (err == nil && fi.Size() == 0)) && len(embeddedSQLiteDLL) > 0 {
-		_ = os.WriteFile(dllPath, embeddedSQLiteDLL, 0o666)
-	}
-	if fileExists(dllPath) {
-		_ = os.Setenv("MYGO_SQLITE_LIBRARY", dllPath)
-	}
 
 	a := newApp(*dbFlag, *queryFlag, *settingsFlag)
 	if *addFlag {
@@ -190,12 +183,14 @@ func main() {
 		}
 		a.setupTray()
 		a.startAutoSync()
+		a.startPDFAutoSync()
 		if a.loadErrSig.Peek() == "" {
 			go a.loadData(win)
 		}
 		mygo.App.OnQuit(func() {
 			a.quitting = true
 			a.stopAutoSync()
+			a.stopPDFAutoSync()
 			a.destroyTray()
 			if a.store != nil {
 				_ = a.store.Close()

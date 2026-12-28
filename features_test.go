@@ -629,7 +629,7 @@ func TestExcludedWorkbooksConcretePathHidesSidebarAndPrunes(t *testing.T) {
 	}
 
 	// Saving concrete excluded path immediately removes it from left sidebar and results.
-	if errMsg := a.savePathsSettings("", "", quotedFullPath, ""); errMsg != "" {
+	if errMsg := a.savePathsSettings("", "", "", quotedFullPath, ""); errMsg != "" {
 		t.Fatalf("savePathsSettings error: %s", errMsg)
 	}
 	if len(a.books) != 1 || a.books[0].SourceFile != keepFile {
@@ -836,8 +836,11 @@ func TestEplanSAPEnrichmentAndExtendedLibrary(t *testing.T) {
 	a.store = store
 	a.loading = false
 	a.applyLoaded(parts, books, summary, 0, "", "")
-	if len(a.extParts) != 1 || a.extParts[0].BHSNo != "851216124" {
-		t.Fatalf("expected 1 extended part 851216124, got %+v", a.extParts)
+	if a.extCountSig.Peek() != 1 {
+		t.Fatalf("expected extCountSig=1 before lazy load, got %d", a.extCountSig.Peek())
+	}
+	if ext := a.ensureExtParts(); len(ext) != 1 || ext[0].BHSNo != "851216124" {
+		t.Fatalf("expected 1 extended part 851216124, got %+v", ext)
 	}
 
 	// 4. Filter SAP risk parts surfaces 851160675.
@@ -1268,5 +1271,192 @@ func TestDetailFormattingBrandsPDFSortAndAlignment(t *testing.T) {
 	subCX := subR.X + subR.W/2
 	if dx := subCX - cardCX; dx < -2 || dx > 2 {
 		t.Errorf("theme card subtitle not centered inside card: cardCX=%.1f subCX=%.1f", cardCX, subCX)
+	}
+}
+
+func TestTopNavSettingsAndPDFSyncEnhancements(t *testing.T) {
+	// 1. Default config includes 24h PDF auto-sync and default NEW PARTS folder.
+	def := defaultConfig()
+	if def.PDFAutoSyncHours != 24 {
+		t.Fatalf("default PDFAutoSyncHours = %d, want 24", def.PDFAutoSyncHours)
+	}
+	if def.PDFNewPartsPath != defaultPDFNewPartsPath {
+		t.Fatalf("default PDFNewPartsPath = %q, want %q", def.PDFNewPartsPath, defaultPDFNewPartsPath)
+	}
+
+	// 2. PDFScanner.SyncWithReport + SyncNewPartsDir incremental merge & diff reporting.
+	dir := t.TempDir()
+	mainRoot := filepath.Join(dir, "2.1.1_Data sheet")
+	newPartsDir := filepath.Join(mainRoot, "NEW PARTS")
+	if err := os.MkdirAll(newPartsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pOld := filepath.Join(mainRoot, "851100001_Base.pdf")
+	if err := os.WriteFile(pOld, []byte("%PDF-1.4 base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := NewPDFScanner(dir, []string{mainRoot})
+	rep1, err := scanner.SyncWithReport(true)
+	if err != nil {
+		t.Fatalf("initial SyncWithReport failed: %v", err)
+	}
+	if rep1.TotalCount != 1 || len(rep1.Added) != 1 || rep1.Added[0].Name != "851100001_Base.pdf" {
+		t.Fatalf("unexpected initial PDF sync report: %+v", rep1)
+	}
+	fullScanTime := scanner.ScannedAt()
+
+	// Add a new PDF inside NEW PARTS matching a newly synced Excel BHS material number, and update existing.
+	pNew := filepath.Join(newPartsDir, "851299888_Siemens_NewContactor.pdf")
+	if err := os.WriteFile(pNew, []byte("%PDF-1.4 new part"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repInc, err := scanner.SyncNewPartsDir(newPartsDir, []string{"851299888"})
+	if err != nil {
+		t.Fatalf("SyncNewPartsDir failed: %v", err)
+	}
+	if len(repInc.Added) != 1 || repInc.Added[0].Name != "851299888_Siemens_NewContactor.pdf" {
+		t.Fatalf("expected 1 added PDF from NEW PARTS, got %+v", repInc.Added)
+	}
+	if repInc.MatchedNewBHS[strings.ToLower(pNew)] != "851299888" {
+		t.Fatalf("expected NEW PARTS PDF matched to BHS 851299888, got %+v", repInc.MatchedNewBHS)
+	}
+	if scanner.Count() != 2 || !scanner.HasMatch("851299888") {
+		t.Fatalf("expected merged PDF index count=2 and match for 851299888, count=%d", scanner.Count())
+	}
+	// Incremental NEW PARTS sync must NOT reset the 24h full-sync ScannedAt timestamp.
+	if !scanner.ScannedAt().Equal(fullScanTime) {
+		t.Fatalf("SyncNewPartsDir unexpectedly altered full-sync ScannedAt: %v vs %v", scanner.ScannedAt(), fullScanTime)
+	}
+
+	// Update the NEW PARTS PDF content -> detected as Updated, not Added.
+	if err := os.WriteFile(pNew, []byte("%PDF-1.4 new part rev2 longer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repUpd, err := scanner.SyncNewPartsDir(newPartsDir, []string{"851299888"})
+	if err != nil {
+		t.Fatalf("2nd SyncNewPartsDir failed: %v", err)
+	}
+	if len(repUpd.Added) != 0 || len(repUpd.Updated) != 1 {
+		t.Fatalf("expected 0 added, 1 updated; got added=%d updated=%d", len(repUpd.Added), len(repUpd.Updated))
+	}
+
+	// 3. UI verification: top navbar omits 手册, settings omits duplicate bottom 关闭 button, pdfSyncDialog displays changes.
+	a := newApp(dir, "", false)
+	a.loading = false
+	a.loadingSig.Set(false)
+	a.pdfScanner = scanner
+	a.allParts = []*Part{{ID: 1, BHSNo: "851299888", DescriptionCN: "新款接触器", Category: "Relay", Status: "active"}}
+	a.parts = a.allParts
+	a.allSummary = Summary{Total: 1}
+	a.summary = a.allSummary
+	a.summarySig.Set(a.summary)
+	a.refreshResults(0)
+
+	tt := ui.NewTester(a.view, 1280, 820)
+	tt.Frame()
+	if _, ok := tt.Find("全部"); !ok {
+		t.Fatalf("expected 全部 tab in top navbar")
+	}
+	if _, ok := tt.Find("BOM 对比"); !ok {
+		t.Fatalf("expected BOM 对比 tab in top navbar")
+	}
+	// 手册 should no longer appear as a top navbar tab (only column header inside the table uses 手册).
+	if navAll, ok := tt.Find("全部"); ok {
+		if rPdf, okPdf := tt.Find("手册"); okPdf && rPdf.Y < navAll.Y+navAll.H+4 {
+			t.Errorf("top navbar should not contain 手册 tab, found at Y=%.1f (nav Y=%.1f)", rPdf.Y, navAll.Y)
+		}
+	}
+
+	// Settings dialog: only the top-right × close icon (single "关闭" label near top), no bottom "关闭" button.
+	a.openDatasheetSettings()
+	tt.Frame()
+	closeCnt := 0
+	for _, txt := range tt.Texts() {
+		if txt == "关闭" {
+			closeCnt++
+		}
+	}
+	if closeCnt != 1 {
+		t.Errorf("settings dialog should have exactly 1 close control (top-right ×), got %d", closeCnt)
+	}
+	if rClose, ok := tt.Find("关闭"); ok && rClose.Y > 180 {
+		t.Errorf("expected single close button in top header, got Y=%.1f", rClose.Y)
+	}
+	a.settingsOpenSig.Set(false)
+	tt.Frame()
+
+	// PDF Sync dialog shows newly added/updated PDFs intuitively.
+	a.pdfSyncReportSig.Set(repInc)
+	a.pdfSyncOpenSig.Set(true)
+	tt.Frame()
+	if !tt.HasText("851299888_Siemens_NewContactor.pdf") || !tt.HasText("本次新增") || !tt.HasText("新增") {
+		t.Errorf("pdfSyncDialog missing expected newly synced PDF details")
+	}
+}
+
+func TestMemoryOptimizationInvariants(t *testing.T) {
+	// 1. Zero-allocation search helpers parity
+	if !foldEqual("SIEMENS", "siemens") || !foldHasPrefix("3RT2016-1BB41", "3rt20") || !foldContains("ABB Breaker 16A", "breaker") {
+		t.Fatalf("fold* helpers failed basic ASCII checks")
+	}
+	if !foldContains("微型断路器 3P", "断路器") || foldContains("接触器 24V", "断路器") {
+		t.Fatalf("foldContains failed CJK checks")
+	}
+	if !alnumEqual("3RT2016-1BB41", "3rt20161bb41") || !alnumContains("EL-2008/0010", "el2008") || !alnumSubseq("3r211", "3RV2011-1AA10") {
+		t.Fatalf("alnum* helpers failed normalized/subseq checks")
+	}
+	if sc, w := scanASCIIWordsFuzzy("Siemens 3RT2015 Contactor", "simens", 1, 0, ""); sc == 0 || w != "siemens" {
+		t.Fatalf("scanASCIIWordsFuzzy('simens') = (%d, %q), want (>0, siemens)", sc, w)
+	}
+
+	// 2. Lazy extended library stays unloaded at startup and releases when leaving 扩展库
+	tmp := t.TempDir()
+	seed, err := os.ReadFile(filepath.Join("data", "masterlist.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(tmp, "mem.db")
+	if err := os.WriteFile(dbPath, seed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	store, err := OpenStore(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.SavePart(ctx, &Part{BHSNo: "851100001", Category: "PLC", DescriptionCN: "模块", Status: "active", Origin: "manual"}, true); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 2 enrichments: 1 matching Masterlist, 1 extended-only
+	if _, err := store.db.Execute(ctx, `INSERT INTO enrichment (bhs_no,eplan_group,eplan_mfr,eplan_type,sap_status) VALUES ('851100001','Common','Beckhoff','EL2008','50'),('851999999','Uncommon','Siemens','3RT2016','50')`); err != nil {
+		t.Fatal(err)
+	}
+
+	parts, books, sum, err := store.LoadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(dbPath, "", false)
+	a.exeDir = tmp
+	a.store = store
+	a.loading = false
+	a.applyLoaded(parts, books, sum, 0, "", "")
+	if len(a.enrichMap) != 1 {
+		t.Fatalf("expected startup enrichMap to hold only matched Masterlist parts (1), got %d", len(a.enrichMap))
+	}
+	if len(a.extParts) != 0 || a.extCountSig.Peek() != 1 {
+		t.Fatalf("expected lazy extParts=0 and extCountSig=1 at startup, got extParts=%d count=%d", len(a.extParts), a.extCountSig.Peek())
+	}
+	// Selecting 扩展库 materializes extParts on demand
+	a.selectWorkbook(extWorkbookSel)
+	if len(a.extParts) != 1 || len(a.results) != 1 || a.results[0].BHSNo != "851999999" {
+		t.Fatalf("expected 扩展库 to load 851999999 on demand, got extParts=%d results=%d", len(a.extParts), len(a.results))
+	}
+	// Leaving 扩展库 releases extParts back to nil
+	a.selectWorkbook(-1)
+	if len(a.extParts) != 0 {
+		t.Fatalf("expected extParts to be released after leaving 扩展库, got %d", len(a.extParts))
 	}
 }

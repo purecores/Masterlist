@@ -37,12 +37,17 @@ type SyncResult struct {
 	UnchangedParts    int      `json:"unchanged_parts"`
 	ManualPreserved   int      `json:"manual_preserved"`
 	ExcludedPruned    int      `json:"excluded_pruned"`
-	EnrichEplanRows   int      `json:"enrich_eplan_rows"`
-	EnrichSAPRows     int      `json:"enrich_sap_rows"`
-	EnrichMerged      int      `json:"enrich_merged"`
-	Errors            []string `json:"errors"`
-	SummaryMessage    string   `json:"summary_message"`
-	DryRun            bool     `json:"dry_run"`
+	EnrichEplanRows    int               `json:"enrich_eplan_rows"`
+	EnrichSAPRows      int               `json:"enrich_sap_rows"`
+	EnrichMerged       int               `json:"enrich_merged"`
+	NewBHSNumbers      []string          `json:"new_bhs_numbers,omitempty"`
+	NewPartsPDFAdded   []PDFFile         `json:"new_parts_pdf_added,omitempty"`
+	NewPartsPDFUpdated []PDFFile         `json:"new_parts_pdf_updated,omitempty"`
+	NewPartsPDFMatches map[string]string `json:"new_parts_pdf_matches,omitempty"`
+	NewPartsPDFNote    string            `json:"new_parts_pdf_note,omitempty"`
+	Errors             []string          `json:"errors"`
+	SummaryMessage     string            `json:"summary_message"`
+	DryRun             bool              `json:"dry_run"`
 }
 
 var (
@@ -892,6 +897,7 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 
 	var stmts []sqlite.Statement
 	var toInsert []*Part
+	seenNewBHS := make(map[string]bool)
 	anyChanged := false
 
 	if !dryRun && len(excluded) > 0 {
@@ -1013,6 +1019,10 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 					existing := existingIdx.find(sheet.name, p.SourceRow, p)
 					if existing == nil {
 						res.NewPartsAdded++
+						if bhs := strings.TrimSpace(p.BHSNo); bhs != "" && !seenNewBHS[strings.ToLower(bhs)] {
+							seenNewBHS[strings.ToLower(bhs)] = true
+							res.NewBHSNumbers = append(res.NewBHSNumbers, bhs)
+						}
 						wbImported++
 						anyChanged = true
 						if !dryRun {
@@ -1096,6 +1106,9 @@ func syncExcelMasterlist(ctx context.Context, store *Store, exeDir string, paths
 		res.SummaryMessage = fmt.Sprintf("同步成功：已同步 %d 份 Master E-list 表格（%d 个工作表）%s，成功入库新增 %d 件器件，更新 %d 件，已保护手工维护 %d 件。",
 			res.FilesScanned, res.SheetsScanned, skipNote, res.NewPartsAdded, res.UpdatedParts, res.ManualPreserved)
 	}
+	if store != nil {
+		store.ShrinkMemory(ctx)
+	}
 	return res, nil
 }
 
@@ -1140,6 +1153,89 @@ func (a *app) stopAutoSync() {
 
 func (a *app) restartAutoSync() { a.stopAutoSync(); a.startAutoSync() }
 
+func (a *app) pdfAutoSyncInterval() time.Duration {
+	if a.cfg.PDFAutoSyncHours <= 0 {
+		return 0
+	}
+	return time.Duration(a.cfg.PDFAutoSyncHours) * time.Hour
+}
+
+func (a *app) startPDFAutoSync() {
+	a.autoPDFSync.mu.Lock()
+	defer a.autoPDFSync.mu.Unlock()
+	interval := a.pdfAutoSyncInterval()
+	if a.autoPDFSync.stop != nil || interval <= 0 {
+		return
+	}
+	stop := make(chan struct{})
+	a.autoPDFSync.stop = stop
+	// Align the first tick to ScannedAt + interval so restarts don't lose track of the 24h cadence.
+	firstDelay := interval
+	if at := a.pdfScanner.ScannedAt(); !at.IsZero() {
+		if rem := interval - time.Since(at); rem > time.Minute {
+			firstDelay = rem
+		} else {
+			firstDelay = interval
+		}
+	}
+	go func() {
+		timer := time.NewTimer(firstDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
+			}
+			a.publish(a.runAutoPDFSync)
+			timer.Reset(interval)
+		}
+	}()
+}
+
+func (a *app) stopPDFAutoSync() {
+	a.autoPDFSync.mu.Lock()
+	defer a.autoPDFSync.mu.Unlock()
+	if a.autoPDFSync.stop != nil {
+		close(a.autoPDFSync.stop)
+		a.autoPDFSync.stop = nil
+	}
+}
+
+func (a *app) restartPDFAutoSync() { a.stopPDFAutoSync(); a.startPDFAutoSync() }
+
+func (a *app) runAutoPDFSync() {
+	if a.pdfScanner == nil || a.cfg.PDFAutoSyncHours <= 0 {
+		return
+	}
+	a.autoPDFSync.mu.Lock()
+	if a.autoPDFSync.jobRunning {
+		a.autoPDFSync.mu.Unlock()
+		return
+	}
+	a.autoPDFSync.jobRunning = true
+	a.autoPDFSync.mu.Unlock()
+	go func() {
+		rep, err := a.pdfScanner.SyncWithReport(true)
+		a.publish(func() {
+			a.autoPDFSync.mu.Lock()
+			a.autoPDFSync.jobRunning = false
+			a.autoPDFSync.mu.Unlock()
+			a.pdfVerSig.Set(a.pdfVerSig.Peek() + 1)
+			if rep != nil {
+				a.pdfSyncReportSig.Set(rep)
+			}
+			if a.fileListOpenSig.Peek() {
+				a.refreshFileListDisplay()
+			}
+			a.refreshTray()
+			if err == nil && rep != nil && (len(rep.Added) > 0 || len(rep.Updated) > 0) {
+				a.toast(fmt.Sprintf("定时手册同步完成：新增 %d 份，更新 %d 份", len(rep.Added), len(rep.Updated)))
+			}
+		})
+	}()
+}
+
 func syncAllSources(ctx context.Context, store *Store, exeDir string, paths, excluded []string, eplanPath, sapPath string, dryRun bool) (*SyncResult, error) {
 	res, err := syncExcelMasterlist(ctx, store, exeDir, paths, excluded, dryRun)
 	if err != nil {
@@ -1159,6 +1255,9 @@ func syncAllSources(ctx context.Context, store *Store, exeDir string, paths, exc
 			res.SummaryMessage += note
 		}
 	}
+	if store != nil {
+		store.ShrinkMemory(ctx)
+	}
 	return res, nil
 }
 
@@ -1174,13 +1273,34 @@ func (a *app) runAutoSync() {
 	a.autoSync.jobRunning = true
 	a.autoSync.mu.Unlock()
 	store, exeDir, paths, excl := a.store, a.exeDir, slices.Clone(a.cfg.MasterlistPaths), slices.Clone(a.cfg.ExcludedWorkbooks)
-	epPath, sapPath := a.cfg.EplanExcelPath, a.cfg.SAPExcelPath
+	epPath, sapPath, newPartsDir := a.cfg.EplanExcelPath, a.cfg.SAPExcelPath, a.cfg.PDFNewPartsPath
 	go func() {
 		res, err := syncAllSources(context.Background(), store, exeDir, paths, excl, epPath, sapPath, false)
+		var pdfRep *PDFSyncReport
+		if err == nil && len(res.NewBHSNumbers) > 0 && a.pdfScanner != nil && strings.TrimSpace(newPartsDir) != "" {
+			if r, pErr := a.pdfScanner.SyncNewPartsDir(newPartsDir, res.NewBHSNumbers); r != nil {
+				pdfRep = r
+				res.NewPartsPDFAdded = r.Added
+				res.NewPartsPDFUpdated = r.Updated
+				res.NewPartsPDFMatches = r.MatchedNewBHS
+				res.NewPartsPDFNote = r.SummaryMessage
+			} else if pErr != nil {
+				res.NewPartsPDFNote = pErr.Error()
+			}
+		}
 		a.publish(func() {
 			a.autoSync.mu.Lock()
 			a.autoSync.jobRunning = false
 			a.autoSync.mu.Unlock()
+			if pdfRep != nil {
+				a.pdfVerSig.Set(a.pdfVerSig.Peek() + 1)
+				if len(pdfRep.Added) > 0 || len(pdfRep.Updated) > 0 {
+					a.pdfSyncReportSig.Set(pdfRep)
+				}
+				if a.fileListOpenSig.Peek() {
+					a.refreshFileListDisplay()
+				}
+			}
 			if err == nil && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0 || res.EnrichEplanRows > 0 || res.EnrichSAPRows > 0) {
 				_ = a.reload(0)
 			}

@@ -48,11 +48,10 @@ type app struct {
 	cfg                                                                    Config
 	tray                                                                   *mygo.Tray
 	summary, allSummary                                                    Summary
-	parts, allParts, extParts, results, resultsBuf, partRef                []*Part
+	parts, allParts, extParts, results, resultsBuf                         []*Part
 	books, allBooks                                                        []WorkbookInfo
 	extBook                                                                WorkbookInfo
 	enrichMap                                                              map[string]*PartEnrichment
-	partGrams, extGrams                                                    map[string][]int32
 	activeTokens                                                           []queryToken
 	matchInfo                                                              map[int64]partMatchInfo
 	workbookSel, sheetSel, resultSel, filterStatus, filterTypes            int
@@ -63,14 +62,16 @@ type app struct {
 	draft                                                                  Part
 	pdfScanner                                                             *PDFScanner
 	autoSync                                                               autoSyncState
+	autoPDFSync                                                            autoSyncState
 
-	loadingSig, sortDescSig, inspectorSig, detailPinnedSig   *ui.Signal[bool]
-	lightThemeSig, formOpenSig, settingsOpenSig, syncOpenSig *ui.Signal[bool]
-	syncRunningSig, syncDryRunSig, fileListOpenSig           *ui.Signal[bool]
-	fileListSyncingSig, surfaceFrostSig, compactModeSig      *ui.Signal[bool]
-	wbPopOpenSig, sheetPopOpenSig, splitTechSig              *ui.Signal[bool]
-	loadErrSig, sheetChoiceSig, querySig, sortLabelSig       *ui.Signal[string]
-	trayStatusSig, syncErrSig, fileListStatusSig             *ui.Signal[string]
+	loadingSig, sortDescSig, inspectorSig, detailPinnedSig      *ui.Signal[bool]
+	lightThemeSig, formOpenSig, settingsOpenSig, syncOpenSig    *ui.Signal[bool]
+	syncRunningSig, syncDryRunSig, fileListOpenSig              *ui.Signal[bool]
+	pdfSyncOpenSig, pdfSyncRunningSig                           *ui.Signal[bool]
+	fileListSyncingSig, surfaceFrostSig, compactModeSig         *ui.Signal[bool]
+	wbPopOpenSig, sheetPopOpenSig, splitTechSig                 *ui.Signal[bool]
+	loadErrSig, sheetChoiceSig, querySig, sortLabelSig          *ui.Signal[string]
+	trayStatusSig, syncErrSig, pdfSyncErrSig, fileListStatusSig *ui.Signal[string]
 	wbFilterSig, sheetFilterSig, colorThemeSig               *ui.Signal[string]
 	workbookSelSig, sheetSelSig, filterVerSig, themeModeSig  *ui.Signal[int]
 	surfaceModeSig, densityModeSig, themesVerSig             *ui.Signal[int]
@@ -83,6 +84,7 @@ type app struct {
 	resultsSig                                               *ui.Signal[[]*Part]
 	sheetChoicesSig                                          *ui.Signal[[]string]
 	syncResultSig                                            *ui.Signal[*SyncResult]
+	pdfSyncReportSig                                         *ui.Signal[*PDFSyncReport]
 	fileListRowsSig                                          *ui.Signal[[]fileRow]
 	colWidthsSig                                             *ui.Signal[[7]float32]
 	compactWidthsSig                                         *ui.Signal[[5]float32]
@@ -222,6 +224,8 @@ func newApp(dbPath, initialQuery string, openSettings bool) *app {
 		trayStatusSig: ui.NewSignal(""), formOpenSig: ui.NewSignal(false), settingsOpenSig: ui.NewSignal(openSettings),
 		syncOpenSig: ui.NewSignal(false), syncRunningSig: ui.NewSignal(false), syncDryRunSig: ui.NewSignal(false),
 		syncErrSig: ui.NewSignal(""), syncResultSig: ui.NewSignal[*SyncResult](nil),
+		pdfSyncOpenSig: ui.NewSignal(false), pdfSyncRunningSig: ui.NewSignal(false),
+		pdfSyncErrSig: ui.NewSignal(""), pdfSyncReportSig: ui.NewSignal[*PDFSyncReport](nil),
 		fileListOpenSig: ui.NewSignal(false), fileListStatusSig: ui.NewSignal(""), fileListSyncingSig: ui.NewSignal(false),
 		fileListRowsSig: ui.NewSignalFunc[[]fileRow](nil, nil), fileListCountSig: ui.NewSignal(0),
 		fileListDirCntSig: ui.NewSignal(0), searchVerSig: ui.NewSignal(0),
@@ -287,15 +291,20 @@ func (a *app) loadData(win *mygo.Window) {
 		}
 	})
 	at := a.pdfScanner.ScannedAt()
-	if !a.pdfScanner.HasIndex() || at.IsZero() || a.cfg.PDFIndexMaxAgeMinutes <= 0 || time.Since(at) > time.Duration(a.cfg.PDFIndexMaxAgeMinutes)*time.Minute {
+	maxAge := a.pdfAutoSyncInterval()
+	if !a.pdfScanner.HasIndex() || at.IsZero() || (maxAge > 0 && time.Since(at) >= maxAge) {
 		a.scanDatasheetsAsync(false)
 	}
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		trimProcessMemory()
+	}()
 }
 
 func (a *app) applyLoaded(parts []*Part, books []WorkbookInfo, summary Summary, keepID int64, selFile, selSheet string) {
 	a.allParts, a.allBooks, a.allSummary = parts, books, summary
 	if a.store != nil {
-		if em := a.store.Enrichments(); em != nil {
+		if em := a.store.TakeEnrichments(); em != nil {
 			a.enrichMap = em
 		}
 	}
@@ -355,11 +364,19 @@ func (a *app) applyExcludedFilter(keepID int64, selFile, selSheet string) {
 		parts, books, summary = fParts, fBooks, sm
 	}
 	a.parts, a.books, a.summary = parts, books, summary
-	a.extParts, a.extBook = buildExtendedParts(parts, a.enrichMap)
-	a.extCountSig.Set(len(a.extParts))
+	a.extParts = nil
+	if a.store != nil {
+		extCnt, extWb := a.store.ExtendedLibrarySummary(context.Background(), parts)
+		a.extBook = extWb
+		a.extCountSig.Set(extCnt)
+	} else {
+		a.extParts, a.extBook = buildExtendedParts(parts, a.enrichMap)
+		a.extCountSig.Set(len(a.extParts))
+	}
 	a.summarySig.Set(summary)
 	a.booksSig.Set(books)
 	if selFile == virtualEplanSAPFile && a.extBook.Count > 0 {
+		a.ensureExtParts()
 		a.workbookSel, a.sheetSel = extWorkbookSel, -1
 		for j, sh := range a.extBook.Sheets {
 			if sh.Name == selSheet {
@@ -390,9 +407,31 @@ func (a *app) applyExcludedFilter(keepID int64, selFile, selSheet string) {
 		a.sheetSelSig.Set(a.sheetSel)
 		a.syncSheetChoices()
 	}
-	a.rebuildPartIndex()
 	a.refreshResults(keepID)
 	a.refreshTray()
+}
+
+func (a *app) ensureExtParts() []*Part {
+	if len(a.extParts) > 0 {
+		return a.extParts
+	}
+	if a.store != nil {
+		a.extParts, a.extBook = a.store.LoadExtendedParts(context.Background(), a.parts)
+		a.extCountSig.Set(len(a.extParts))
+		return a.extParts
+	}
+	if len(a.enrichMap) > 0 {
+		a.extParts, a.extBook = buildExtendedParts(a.parts, a.enrichMap)
+		a.extCountSig.Set(len(a.extParts))
+	}
+	return a.extParts
+}
+
+func (a *app) releaseExtParts() {
+	if a.store != nil && len(a.extParts) > 0 && a.workbookSel != extWorkbookSel {
+		a.extParts = nil
+		go trimProcessMemory()
+	}
 }
 
 func (a *app) reload(keepID int64) error {
@@ -406,25 +445,6 @@ func (a *app) reload(keepID int64) error {
 	}
 	a.applyLoaded(parts, books, summary, keepID, selFile, selSheet)
 	return nil
-}
-
-func (a *app) rebuildPartIndex() {
-	blobs := make([]string, len(a.parts))
-	for i, p := range a.parts {
-		p.prepare()
-		blobs[i] = p.searchBlob
-	}
-	a.partGrams, a.partRef = buildTrigramIndexLimit(blobs, 256), a.parts
-	if len(a.extParts) > 0 {
-		extBlobs := make([]string, len(a.extParts))
-		for i, p := range a.extParts {
-			p.prepare()
-			extBlobs[i] = p.searchBlob
-		}
-		a.extGrams = buildTrigramIndexLimit(extBlobs, 256)
-	} else {
-		a.extGrams = nil
-	}
 }
 
 func (a *app) selectedBook() *WorkbookInfo {
@@ -551,10 +571,81 @@ func isSubsequence(needle, hay string) bool {
 }
 
 func scorePart(p *Part, tokens []queryToken) int {
-	return scorePartDetail(p, tokens).score
+	return scorePartDetail(p, tokens, true).score
 }
 
-func scorePartDetail(p *Part, tokens []queryToken) partMatchInfo {
+// partFieldContains checks whether any searchable text on p (including SearchText & Enrich) contains lowerTarget (0 allocs).
+func partAnyContainsFold(p *Part, lowerTarget string) bool {
+	if p.SearchText != "" && foldContains(p.SearchText, lowerTarget) {
+		return true
+	}
+	if foldContains(p.BHSNo, lowerTarget) || foldContains(p.DescriptionCN, lowerTarget) ||
+		foldContains(p.DescriptionEN, lowerTarget) || foldContains(p.Spec, lowerTarget) ||
+		foldContains(p.Manufacturer, lowerTarget) || foldContains(p.OrderNo, lowerTarget) ||
+		foldContains(p.Category, lowerTarget) || foldContains(categoryName(p.Category), lowerTarget) ||
+		foldContains(p.Remark, lowerTarget) || foldContains(p.AlternateNo, lowerTarget) ||
+		foldContains(p.RelatedPart, lowerTarget) || foldContains(p.Machine, lowerTarget) ||
+		foldContains(p.SourceFile, lowerTarget) || foldContains(p.SourceSheet, lowerTarget) {
+		return true
+	}
+	if e := p.Enrich; e != nil {
+		if foldContains(e.EplanMfr, lowerTarget) || foldContains(e.EplanType, lowerTarget) ||
+			foldContains(e.EplanOrder, lowerTarget) || foldContains(e.EplanDesc1, lowerTarget) ||
+			foldContains(e.EplanDesc2, lowerTarget) || foldContains(e.EplanDesc3, lowerTarget) ||
+			foldContains(e.EplanTech, lowerTarget) || foldContains(e.SAPDesc, lowerTarget) ||
+			foldContains(e.SAPMfr, lowerTarget) || foldContains(e.SAPDims, lowerTarget) ||
+			foldContains(e.SAPOldNo, lowerTarget) || foldContains(e.SAPFollowUp, lowerTarget) ||
+			foldContains(e.SAPStatus, lowerTarget) {
+			return true
+		}
+		if _, zh := globalHeadingDict.Lookup(e.EplanDesc1); zh != "" && foldContains(zh, lowerTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+func partAnyContainsAlnum(p *Part, normTarget string) bool {
+	if p.SearchText != "" && alnumContains(p.SearchText, normTarget) {
+		return true
+	}
+	if alnumContains(p.BHSNo, normTarget) || alnumContains(p.OrderNo, normTarget) ||
+		alnumContains(p.Spec, normTarget) || alnumContains(p.DescriptionCN, normTarget) ||
+		alnumContains(p.DescriptionEN, normTarget) || alnumContains(p.Manufacturer, normTarget) ||
+		alnumContains(p.AlternateNo, normTarget) || alnumContains(p.RelatedPart, normTarget) {
+		return true
+	}
+	if e := p.Enrich; e != nil {
+		if alnumContains(e.EplanType, normTarget) || alnumContains(e.EplanOrder, normTarget) ||
+			alnumContains(e.EplanTech, normTarget) || alnumContains(e.SAPDims, normTarget) ||
+			alnumContains(e.SAPOldNo, normTarget) || alnumContains(e.SAPFollowUp, normTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+func partBestFuzzyWord(p *Part, normTarget string, maxDist int) (int, string) {
+	best, word := 0, ""
+	check := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		best, word = scanASCIIWordsFuzzy(s, normTarget, maxDist, best, word)
+		return best >= 140
+	}
+	if check(p.SearchText) || check(p.Spec) || check(p.OrderNo) || check(p.DescriptionEN) || check(p.Manufacturer) || check(p.BHSNo) {
+		return best, word
+	}
+	if e := p.Enrich; e != nil {
+		if check(e.EplanType) || check(e.EplanOrder) || check(e.EplanTech) || check(e.SAPDesc) || check(e.EplanDesc1) || check(e.EplanMfr) {
+			return best, word
+		}
+	}
+	return best, word
+}
+
+func scorePartDetail(p *Part, tokens []queryToken, allowFuzzy bool) partMatchInfo {
 	var info partMatchInfo
 	total := 0
 	var fuzzyFrom, fuzzyTo, hiddenField, hiddenVal string
@@ -565,54 +656,54 @@ func scorePartDetail(p *Part, tokens []queryToken) partMatchInfo {
 		matchedNorm := tk.norm
 		r, n := tk.raw, tk.norm
 
-		if p.bhsLower != "" {
-			if p.bhsLower == r || (n != "" && p.bhsNorm == n) {
+		if p.BHSNo != "" {
+			if foldEqual(p.BHSNo, r) || (n != "" && alnumEqual(p.BHSNo, n)) {
 				best = max(best, 10000)
-			} else if strings.HasPrefix(p.bhsLower, r) || (n != "" && strings.HasPrefix(p.bhsNorm, n)) {
+			} else if foldHasPrefix(p.BHSNo, r) || (n != "" && alnumHasPrefix(p.BHSNo, n)) {
 				best = max(best, 5000)
-			} else if strings.Contains(p.bhsLower, r) || (len(n) >= 3 && strings.Contains(p.bhsNorm, n)) {
+			} else if foldContains(p.BHSNo, r) || (len(n) >= 3 && alnumContains(p.BHSNo, n)) {
 				best = max(best, 2200)
 			}
 		}
 		if best < 5000 {
-			if p.orderLower == r || (n != "" && p.orderNorm == n) || p.specLower == r || (n != "" && p.specNorm == n) {
+			if foldEqual(p.OrderNo, r) || (n != "" && alnumEqual(p.OrderNo, n)) || foldEqual(p.Spec, r) || (n != "" && alnumEqual(p.Spec, n)) {
 				best = max(best, 4000)
-			} else if strings.HasPrefix(p.orderLower, r) || strings.HasPrefix(p.specLower, r) ||
-				(len(n) >= 3 && (strings.HasPrefix(p.orderNorm, n) || strings.HasPrefix(p.specNorm, n))) {
+			} else if foldHasPrefix(p.OrderNo, r) || foldHasPrefix(p.Spec, r) ||
+				(len(n) >= 3 && (alnumHasPrefix(p.OrderNo, n) || alnumHasPrefix(p.Spec, n))) {
 				best = max(best, 2500)
-			} else if strings.Contains(p.orderLower, r) || strings.Contains(p.specLower, r) ||
-				(len(n) >= 3 && (strings.Contains(p.orderNorm, n) || strings.Contains(p.specNorm, n))) {
+			} else if foldContains(p.OrderNo, r) || foldContains(p.Spec, r) ||
+				(len(n) >= 3 && (alnumContains(p.OrderNo, n) || alnumContains(p.Spec, n))) {
 				best = max(best, 1500)
 			}
 		}
 		if best < 1500 {
-			if p.descCNLower == r || p.descENLower == r {
+			if foldEqual(p.DescriptionCN, r) || foldEqual(p.DescriptionEN, r) {
 				best = max(best, 1400)
-			} else if strings.HasPrefix(p.descCNLower, r) || strings.HasPrefix(p.descENLower, r) {
+			} else if foldHasPrefix(p.DescriptionCN, r) || foldHasPrefix(p.DescriptionEN, r) {
 				best = max(best, 1100)
-			} else if strings.Contains(p.descCNLower, r) || strings.Contains(p.descENLower, r) {
+			} else if foldContains(p.DescriptionCN, r) || foldContains(p.DescriptionEN, r) {
 				best = max(best, 850)
 			}
 		}
-		if best < 850 && p.mfrLower != "" {
-			if p.mfrLower == r {
+		if best < 850 && p.Manufacturer != "" {
+			if foldEqual(p.Manufacturer, r) {
 				best = max(best, 800)
-			} else if strings.HasPrefix(p.mfrLower, r) {
+			} else if foldHasPrefix(p.Manufacturer, r) {
 				best = max(best, 650)
-			} else if strings.Contains(p.mfrLower, r) {
+			} else if foldContains(p.Manufacturer, r) {
 				best = max(best, 500)
 			}
 		}
 		if best == 0 {
-			if strings.Contains(p.searchBlob, r) {
+			if partAnyContainsFold(p, r) {
 				best = 350
-			} else if len(n) >= 3 && strings.Contains(p.alnumBlob, n) {
+			} else if len(n) >= 3 && partAnyContainsAlnum(p, n) {
 				best = 320
 			}
 		}
 		if best == 0 {
 			for _, syn := range tk.syns {
-				if strings.Contains(p.searchBlob, syn) {
+				if partAnyContainsFold(p, syn) {
 					best = 260
 					tokKind = matchSynonym
 					matchedTerm = syn
@@ -621,28 +712,18 @@ func scorePartDetail(p *Part, tokens []queryToken) partMatchInfo {
 				}
 			}
 		}
-		if best == 0 && tk.isASCII && len(n) >= 4 {
+		if best == 0 && allowFuzzy && tk.isASCII && len(n) >= 4 {
 			maxDist := 1
 			if len(n) >= 7 {
 				maxDist = 2
 			}
-			bestWord := ""
-			for _, w := range p.words {
-				if d := damerauLevenshtein(n, w, maxDist); d <= maxDist {
-					if sc := 180 - d*40; sc > best {
-						best = sc
-						bestWord = w
-					}
-					if d == 1 {
-						break
-					}
-				}
-			}
-			if best > 0 {
+			bestSc, bestWord := partBestFuzzyWord(p, n, maxDist)
+			if bestSc > 0 {
+				best = bestSc
 				tokKind = matchTypo
 				matchedTerm = bestWord
 				matchedNorm = bestWord
-			} else if len(n) >= 5 && (isSubsequence(n, p.specNorm) || isSubsequence(n, p.orderNorm) || isSubsequence(n, p.bhsNorm)) {
+			} else if len(n) >= 5 && (alnumSubseq(n, p.Spec) || alnumSubseq(n, p.OrderNo) || alnumSubseq(n, p.BHSNo)) {
 				best = 120
 				tokKind = matchSubseq
 			}
@@ -664,8 +745,8 @@ func scorePartDetail(p *Part, tokens []queryToken) partMatchInfo {
 		if hiddenField == "" {
 			visHit := false
 			if tokKind == matchSubseq {
-				visHit = isSubsequence(n, p.specNorm) || isSubsequence(n, p.bhsNorm)
-				if !visHit && isSubsequence(n, p.orderNorm) {
+				visHit = alnumSubseq(n, p.Spec) || alnumSubseq(n, p.BHSNo)
+				if !visHit && alnumSubseq(n, p.OrderNo) {
 					hiddenField, hiddenVal = "订货号", p.OrderNo
 				}
 			} else if !visibleMatchesTerm(p, matchedTerm, matchedNorm) {
@@ -689,18 +770,18 @@ func scorePartDetail(p *Part, tokens []queryToken) partMatchInfo {
 
 func visibleMatchesTerm(p *Part, raw, norm string) bool {
 	if raw != "" {
-		nameLower := p.descCNLower
-		if p.DescriptionCN == "" {
-			nameLower = p.descENLower
+		nameVal := p.DescriptionCN
+		if nameVal == "" {
+			nameVal = p.DescriptionEN
 		}
-		if strings.Contains(p.bhsLower, raw) || strings.Contains(nameLower, raw) ||
-			strings.Contains(p.specLower, raw) || strings.Contains(p.mfrLower, raw) ||
-			strings.Contains(strings.ToLower(p.SourceLabel()), raw) {
+		if foldContains(p.BHSNo, raw) || foldContains(nameVal, raw) ||
+			foldContains(p.Spec, raw) || foldContains(p.Manufacturer, raw) ||
+			foldContains(p.SourceLabel(), raw) {
 			return true
 		}
 	}
 	if len(norm) >= 3 {
-		if strings.Contains(p.bhsNorm, norm) || strings.Contains(p.specNorm, norm) {
+		if alnumContains(p.BHSNo, norm) || alnumContains(p.Spec, norm) {
 			return true
 		}
 	}
@@ -708,55 +789,55 @@ func visibleMatchesTerm(p *Part, raw, norm string) bool {
 }
 
 func detectHiddenHit(p *Part, raw, norm string) (string, string) {
-	check := func(val, low, nrm string) bool {
+	check := func(val string, tryAlnum bool) bool {
 		if val == "" {
 			return false
 		}
-		if raw != "" && strings.Contains(low, raw) {
+		if raw != "" && foldContains(val, raw) {
 			return true
 		}
-		if len(norm) >= 3 && nrm != "" && strings.Contains(nrm, norm) {
+		if tryAlnum && len(norm) >= 3 && alnumContains(val, norm) {
 			return true
 		}
 		return false
 	}
-	if p.DescriptionCN != "" && check(p.DescriptionEN, p.descENLower, "") {
+	if p.DescriptionCN != "" && check(p.DescriptionEN, false) {
 		return "英文名", p.DescriptionEN
 	}
-	if check(p.OrderNo, p.orderLower, p.orderNorm) {
+	if check(p.OrderNo, true) {
 		return "订货号", p.OrderNo
 	}
 	for _, alt := range []string{p.AlternateNo, p.RelatedPart, p.CNPartNo, p.DonganPartNo, p.SPartNo} {
-		if alt != "" && check(alt, strings.ToLower(alt), normalizeAlnum(alt)) {
+		if alt != "" && check(alt, true) {
 			return "替代号", alt
 		}
 	}
-	if p.Remark != "" && check(p.Remark, strings.ToLower(p.Remark), "") {
+	if p.Remark != "" && check(p.Remark, false) {
 		return "备注", p.Remark
 	}
-	if p.Machine != "" && check(p.Machine, strings.ToLower(p.Machine), "") {
+	if p.Machine != "" && check(p.Machine, false) {
 		return "机型", p.Machine
 	}
-	if check(p.Category, p.catLower, "") || check(categoryName(p.Category), p.catNameLower, "") {
+	if check(p.Category, false) || check(categoryName(p.Category), false) {
 		return "类别", categoryName(p.Category)
 	}
-	if p.SourceFile != "" && check(p.SourceFile, strings.ToLower(p.SourceFile), "") {
+	if p.SourceFile != "" && check(p.SourceFile, false) {
 		return "原表", originalTableName(p.SourceFile)
 	}
 	if e := p.Enrich; e != nil {
-		if e.SAPFollowUp != "" && check(e.SAPFollowUp, strings.ToLower(e.SAPFollowUp), normalizeAlnum(e.SAPFollowUp)) {
+		if e.SAPFollowUp != "" && check(e.SAPFollowUp, true) {
 			return "替代料", e.SAPFollowUp
 		}
-		if e.SAPOldNo != "" && check(e.SAPOldNo, strings.ToLower(e.SAPOldNo), normalizeAlnum(e.SAPOldNo)) {
+		if e.SAPOldNo != "" && check(e.SAPOldNo, true) {
 			return "旧料号", e.SAPOldNo
 		}
-		if e.EplanTech != "" && check(e.EplanTech, strings.ToLower(e.EplanTech), normalizeAlnum(e.EplanTech)) {
+		if e.EplanTech != "" && check(e.EplanTech, true) {
 			return "EPLAN参数", e.EplanTech
 		}
-		if e.SAPDesc != "" && check(e.SAPDesc, strings.ToLower(e.SAPDesc), "") {
+		if e.SAPDesc != "" && check(e.SAPDesc, false) {
 			return "SAP描述", e.SAPDesc
 		}
-		if e.SAPDims != "" && check(e.SAPDims, strings.ToLower(e.SAPDims), normalizeAlnum(e.SAPDims)) {
+		if e.SAPDims != "" && check(e.SAPDims, true) {
 			return "SAP规格", e.SAPDims
 		}
 	}
@@ -986,16 +1067,11 @@ func (a *app) refreshResults(keepID int64) {
 	if len(a.books) != len(a.booksSig.Peek()) {
 		a.booksSig.Set(a.books)
 	}
-	if len(a.parts) > 0 && (len(a.partRef) != len(a.parts) || a.partRef[0] != a.parts[0]) {
-		a.rebuildPartIndex()
-	}
 
 	inExt := a.workbookSel == extWorkbookSel
 	pool := a.parts
-	grams := a.partGrams
 	if inExt {
-		pool = a.extParts
-		grams = a.extGrams
+		pool = a.ensureExtParts()
 	}
 
 	hadQuery := len(a.activeTokens) > 0
@@ -1010,14 +1086,11 @@ func (a *app) refreshResults(keepID int64) {
 		if isPureLetterBHS(p.BHSNo) {
 			return false
 		}
-		if !p.prepared {
-			p.prepare()
-		}
 		if (!inExt && selCat != "" && p.Category != selCat && p.SourceFile != selFile) ||
 			(sheet != "" && p.SourceSheet != sheet && p.Subcategory != sheet) ||
 			(stF == 1 && p.Status != "active") || (stF == 2 && p.Status != "inactive") || (stF == 3 && p.Status != "obsolete") ||
-			(catF != "" && p.catLower != catF && p.catNameLower != catF) ||
-			(mfrF != "" && !strings.Contains(p.mfrLower, mfrF)) {
+			(catF != "" && !foldEqual(p.Category, catF) && !foldEqual(categoryName(p.Category), catF)) ||
+			(mfrF != "" && !foldContains(p.Manufacturer, mfrF)) {
 			return false
 		}
 		if a.filterTypes > 0 {
@@ -1043,56 +1116,33 @@ func (a *app) refreshResults(keepID int64) {
 		return true
 	}
 
-	var candIDs []int32
-	useIndex := false
-	if len(qTokens) > 0 && grams != nil {
-		for _, tk := range qTokens {
-			if len(tk.syns) == 0 {
-				if ids, ok := trigramCandidates(grams, tk.raw); ok && (!useIndex || len(ids) < len(candIDs)) {
-					candIDs, useIndex = ids, true
-				}
-			}
-		}
-	}
-
 	filtered := a.resultsBuf[:0]
 	var matches map[int64]partMatchInfo
 	if len(qTokens) > 0 {
 		matches = make(map[int64]partMatchInfo, 64)
 	}
-
-	runScan := func(useIdx bool) {
+	runPass := func(allowFuzzy bool) {
 		filtered = filtered[:0]
 		if matches != nil {
 			clear(matches)
 		}
-		visit := func(p *Part) {
+		for _, p := range pool {
 			if !baseMatch(p) {
-				return
+				continue
 			}
 			if len(qTokens) > 0 {
-				mi := scorePartDetail(p, qTokens)
+				mi := scorePartDetail(p, qTokens, allowFuzzy)
 				if mi.score == 0 {
-					return
+					continue
 				}
 				matches[p.ID] = mi
 			}
 			filtered = append(filtered, p)
 		}
-		if useIdx {
-			for _, id := range candIDs {
-				visit(pool[id])
-			}
-		} else {
-			for _, p := range pool {
-				visit(p)
-			}
-		}
 	}
-
-	runScan(useIndex)
-	if useIndex && len(filtered) == 0 && len(qTokens) > 0 {
-		runScan(false)
+	runPass(false)
+	if len(filtered) == 0 && len(qTokens) > 0 {
+		runPass(true)
 	}
 	a.resultsBuf = filtered
 
@@ -1124,7 +1174,7 @@ func (a *app) refreshResults(keepID int64) {
 		selID = filtered[a.resultSel].ID
 	}
 	extHits := 0
-	if !inExt && len(filtered) == 0 && len(qTokens) > 0 && len(a.extParts) > 0 {
+	if !inExt && len(filtered) == 0 && len(qTokens) > 0 && a.extCountSig.Peek() > 0 {
 		extHits = a.countExtMatches(qTokens)
 	}
 	a.extHitCntSig.Set(extHits)
@@ -1140,74 +1190,24 @@ func (a *app) refreshResults(keepID int64) {
 }
 
 func (a *app) countExtMatches(qTokens []queryToken) int {
-	if len(qTokens) == 0 || len(a.extParts) == 0 {
+	if len(qTokens) == 0 || a.extCountSig.Peek() == 0 {
 		return 0
 	}
-	var candIDs []int32
-	useIdx := false
-	if a.extGrams != nil {
-		for _, tk := range qTokens {
-			if len(tk.syns) == 0 {
-				if ids, ok := trigramCandidates(a.extGrams, tk.raw); ok && (!useIdx || len(ids) < len(candIDs)) {
-					candIDs, useIdx = ids, true
-				}
-			}
-		}
-	}
+	ext := a.ensureExtParts()
 	cnt := 0
-	if useIdx {
-		for _, id := range candIDs {
-			if scorePart(a.extParts[id], qTokens) > 0 {
-				cnt++
-			}
+	for _, p := range ext {
+		if scorePartDetail(p, qTokens, false).score > 0 {
+			cnt++
 		}
 	}
 	if cnt == 0 {
-		for _, p := range a.extParts {
-			if scorePart(p, qTokens) > 0 {
+		for _, p := range ext {
+			if scorePartDetail(p, qTokens, true).score > 0 {
 				cnt++
 			}
 		}
 	}
 	return cnt
-}
-
-func compareNaturalBHS(a, b string) int {
-	ia, ib := 0, 0
-	for ia < len(a) && ib < len(b) {
-		da := a[ia] >= '0' && a[ia] <= '9'
-		db := b[ib] >= '0' && b[ib] <= '9'
-		if da && db {
-			ea, eb := ia, ib
-			for ea < len(a) && a[ea] >= '0' && a[ea] <= '9' {
-				ea++
-			}
-			for eb < len(b) && b[eb] >= '0' && b[eb] <= '9' {
-				eb++
-			}
-			sa, sb := strings.TrimLeft(a[ia:ea], "0"), strings.TrimLeft(b[ib:eb], "0")
-			if len(sa) != len(sb) {
-				if len(sa) < len(sb) {
-					return -1
-				}
-				return 1
-			}
-			if c := strings.Compare(sa, sb); c != 0 {
-				return c
-			}
-			ia, ib = ea, eb
-			continue
-		}
-		if a[ia] != b[ib] {
-			if a[ia] < b[ib] {
-				return -1
-			}
-			return 1
-		}
-		ia++
-		ib++
-	}
-	return len(a) - len(b)
 }
 
 func isLeadingNineBHS(s string) bool {
@@ -1217,13 +1217,13 @@ func isLeadingNineBHS(s string) bool {
 
 func comparePartsOrdered(mode SortMode, desc bool, x, y *Part) int {
 	if mode == SortBHS {
-		if (x.bhsLower == "") != (y.bhsLower == "") {
-			if x.bhsLower == "" {
+		if (x.BHSNo == "") != (y.BHSNo == "") {
+			if x.BHSNo == "" {
 				return 1
 			}
 			return -1
 		}
-		xNine, yNine := isLeadingNineBHS(x.bhsLower), isLeadingNineBHS(y.bhsLower)
+		xNine, yNine := isLeadingNineBHS(x.BHSNo), isLeadingNineBHS(y.BHSNo)
 		if xNine != yNine {
 			if xNine {
 				return 1
@@ -1242,13 +1242,13 @@ func compareParts(mode SortMode, x, y *Part) int {
 	var c int
 	switch mode {
 	case SortBHS:
-		c = compareNaturalBHS(x.bhsLower, y.bhsLower)
+		c = compareNaturalBHSFold(x.BHSNo, y.BHSNo)
 	case SortName:
-		c = strings.Compare(x.nameLower, y.nameLower)
+		c = compareFold(x.Name(), y.Name())
 	case SortManufacturer:
-		c = strings.Compare(x.mfrLower, y.mfrLower)
+		c = compareFold(x.Manufacturer, y.Manufacturer)
 	case SortSpec:
-		c = strings.Compare(x.specLower, y.specLower)
+		c = compareFold(x.Spec, y.Spec)
 	case SortUpdated:
 		c = strings.Compare(y.UpdatedAt, x.UpdatedAt)
 	}
@@ -1657,6 +1657,9 @@ func (a *app) clearFilters() {
 
 func (a *app) selectWorkbook(idx int) {
 	a.workbookSel, a.sheetSel = idx, -1
+	if idx != extWorkbookSel {
+		a.releaseExtParts()
+	}
 	a.workbookSelSig.Set(idx)
 	a.sheetSelSig.Set(-1)
 	a.syncSheetChoices()
@@ -1748,7 +1751,7 @@ func (a *app) jumpToPart(number string) bool {
 			return true
 		}
 	}
-	for _, p := range a.extParts {
+	for _, p := range a.ensureExtParts() {
 		if strings.EqualFold(p.BHSNo, number) {
 			a.query, a.workbookSel, a.sheetSel, a.inspectorOpen = number, extWorkbookSel, -1, true
 			a.querySig.Set(number)
@@ -1926,13 +1929,17 @@ func (a *app) themeButton() (string, string) {
 
 func (a *app) openDatasheetSettings() { a.datasheetModalOpen = true; a.settingsOpenSig.Set(true) }
 
-func (a *app) savePathsSettings(dsText, mlText, exclText, readerText string) string {
+func (a *app) savePathsSettings(dsText, newPartsText, mlText, exclText, readerText string) string {
 	dsPaths := cleanPathList(strings.Split(dsText, "\n"))
 	if len(dsPaths) == 0 {
 		dsPaths = []string{`..\PartPDF_merged`, `PartPDF_merged`}
 	}
 	pathsChanged := !slices.EqualFunc(a.cfg.DatasheetPaths, dsPaths, strings.EqualFold)
 	a.cfg.DatasheetPaths = dsPaths
+	a.cfg.PDFNewPartsPath = cleanPathEntry(newPartsText)
+	if a.cfg.PDFNewPartsPath == "" {
+		a.cfg.PDFNewPartsPath = defaultPDFNewPartsPath
+	}
 	mlPaths := cleanPathList(strings.Split(mlText, "\n"))
 	if len(mlPaths) == 0 {
 		mlPaths = []string{`..\Masterlist`, `Masterlist`}
@@ -1968,6 +1975,7 @@ func (a *app) savePathsSettings(dsText, mlText, exclText, readerText string) str
 		a.toast("路径配置已更新并保存")
 	}
 	a.restartAutoSync()
+	a.restartPDFAutoSync()
 	a.datasheetModalOpen = false
 	a.settingsOpenSig.Set(false)
 	return ""
@@ -2025,16 +2033,38 @@ func (a *app) triggerSync(dryRun bool) {
 	a.syncErrSig.Set("")
 	go func() {
 		res, err := syncAllSources(context.Background(), a.store, a.exeDir, a.cfg.MasterlistPaths, a.cfg.ExcludedWorkbooks, a.cfg.EplanExcelPath, a.cfg.SAPExcelPath, dryRun)
+		var pdfRep *PDFSyncReport
+		if err == nil && !dryRun && len(res.NewBHSNumbers) > 0 && a.pdfScanner != nil && strings.TrimSpace(a.cfg.PDFNewPartsPath) != "" {
+			if r, pErr := a.pdfScanner.SyncNewPartsDir(a.cfg.PDFNewPartsPath, res.NewBHSNumbers); r != nil {
+				pdfRep = r
+				res.NewPartsPDFAdded = r.Added
+				res.NewPartsPDFUpdated = r.Updated
+				res.NewPartsPDFMatches = r.MatchedNewBHS
+				res.NewPartsPDFNote = r.SummaryMessage
+			} else if pErr != nil {
+				res.NewPartsPDFNote = pErr.Error()
+			}
+		}
 		a.publish(func() {
 			a.syncRunningSig.Set(false)
 			if err != nil {
 				a.syncErrSig.Set(err.Error())
 				return
 			}
+			if pdfRep != nil {
+				a.pdfVerSig.Set(a.pdfVerSig.Peek() + 1)
+				if len(pdfRep.Added) > 0 || len(pdfRep.Updated) > 0 {
+					a.pdfSyncReportSig.Set(pdfRep)
+				}
+				if a.fileListOpenSig.Peek() {
+					a.refreshFileListDisplay()
+				}
+			}
 			a.syncResultSig.Set(res)
 			if !dryRun && (res.NewPartsAdded > 0 || res.UpdatedParts > 0 || res.ExcludedPruned > 0 || res.EnrichEplanRows > 0 || res.EnrichSAPRows > 0) {
 				_ = a.reload(0)
 			}
+			go trimProcessMemory()
 		})
 	}()
 }
@@ -2080,50 +2110,83 @@ func (a *app) refreshFileListDisplay() {
 
 func (a *app) scanDatasheetsAsync(manual bool) {
 	if a.pdfScanner.Scanning() {
-		a.toast("正在扫描数据手册，请稍候")
+		if manual {
+			a.toast("正在扫描数据手册，请稍候")
+		}
+		return
+	}
+	if manual {
+		a.triggerPDFSync(true)
 		return
 	}
 	a.pdfVerSig.Set(a.pdfVerSig.Peek() + 1)
 	go func() {
-		start := time.Now()
-		a.pdfScanner.Scan()
-		cnt, elapsed := a.pdfScanner.Count(), time.Since(start)
+		rep, _ := a.pdfScanner.SyncWithReport(false)
 		a.publish(func() {
+			a.pdfVerSig.Set(a.pdfVerSig.Peek() + 1)
+			if rep != nil {
+				a.pdfSyncReportSig.Set(rep)
+			}
+			if a.fileListOpenSig.Peek() {
+				a.refreshFileListDisplay()
+			}
+			a.refreshTray()
+		})
+	}()
+}
+
+// triggerPDFSync opens the intuitive PDF Sync modal (mirroring Excel's syncDialog)
+// and executes either a full datasheet scan or a fast NEW PARTS incremental sync.
+func (a *app) triggerPDFSync(full bool) {
+	a.pdfSyncOpenSig.Set(true)
+	if a.pdfSyncRunningSig.Peek() || a.pdfScanner.Scanning() {
+		return
+	}
+	a.pdfSyncRunningSig.Set(true)
+	a.pdfSyncErrSig.Set("")
+	a.fileListSyncingSig.Set(true)
+	if full {
+		a.fileListStatusSig.Set("正在全量同步数据手册…")
+	} else {
+		a.fileListStatusSig.Set("正在增量扫描 NEW PARTS 手册…")
+	}
+	newPartsDir := a.cfg.PDFNewPartsPath
+	go func() {
+		var (
+			rep *PDFSyncReport
+			err error
+		)
+		if full {
+			rep, err = a.pdfScanner.SyncWithReport(true)
+		} else {
+			rep, err = a.pdfScanner.SyncNewPartsDir(newPartsDir, nil)
+		}
+		a.publish(func() {
+			a.pdfSyncRunningSig.Set(false)
+			a.fileListSyncingSig.Set(false)
 			a.pdfVerSig.Set(a.pdfVerSig.Peek() + 1)
 			if a.fileListOpenSig.Peek() {
 				a.refreshFileListDisplay()
 			}
 			a.refreshTray()
-			if manual {
-				a.toast(fmt.Sprintf("数据手册扫描完成：%s 份 PDF，用时 %.1f 秒", formatInt(cnt), elapsed.Seconds()))
+			if rep != nil {
+				a.pdfSyncReportSig.Set(rep)
 			}
+			if err != nil {
+				a.pdfSyncErrSig.Set(err.Error())
+				a.fileListStatusSig.Set("同步失败：" + err.Error())
+				return
+			}
+			if rep != nil {
+				a.fileListStatusSig.Set(rep.SummaryMessage)
+			}
+			go trimProcessMemory()
 		})
 	}()
 }
 
 func (a *app) syncFileListAsync() {
-	if a.fileListSyncingSig.Peek() || a.pdfScanner.Scanning() {
-		return
-	}
-	a.fileListSyncingSig.Set(true)
-	a.fileListStatusSig.Set("正在同步文件列表...")
-	go func() {
-		start := time.Now()
-		added, removed, kept, err := a.pdfScanner.SyncFileList()
-		elapsed := time.Since(start)
-		a.publish(func() {
-			a.fileListSyncingSig.Set(false)
-			a.pdfVerSig.Set(a.pdfVerSig.Peek() + 1)
-			a.refreshFileListDisplay()
-			a.refreshTray()
-			if err != nil {
-				a.fileListStatusSig.Set("同步失败：" + err.Error())
-				return
-			}
-			a.fileListStatusSig.Set(fmt.Sprintf("同步完成：新增 %d 份，移除 %d 份，沿用缓存 %d 份，共 %s 份，用时 %.1f 秒",
-				added, removed, kept, formatInt(a.pdfScanner.Count()), elapsed.Seconds()))
-		})
-	}()
+	a.triggerPDFSync(true)
 }
 
 func (a *app) fileLibraryMeta() string {
@@ -2219,7 +2282,7 @@ func (a *app) buildTrayMenu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{ID: "show", Label: "打开器件库", Click: func(*mygo.MenuItem, *mygo.Window) { a.showFromTray() }},
 		{ID: "library", Label: "手册库文件列表...", Click: func(*mygo.MenuItem, *mygo.Window) { a.showFromTray(); a.publish(a.openFileList) }},
-		{ID: "scan", Label: "重新扫描数据手册", Click: func(*mygo.MenuItem, *mygo.Window) { a.scanDatasheetsAsync(false) }},
+		{ID: "scan", Label: "同步数据手册...", Click: func(*mygo.MenuItem, *mygo.Window) { a.showFromTray(); a.publish(func() { a.triggerPDFSync(true) }) }},
 		mygo.Separator(),
 		{ID: "tray", Label: "关闭窗口时最小化到状态栏", Type: mygo.MenuItemCheckbox, Checked: a.cfg.CloseToTray, Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 			a.publish(func() {
@@ -2270,6 +2333,7 @@ func (a *app) handleClose(e *mygo.CloseEvent) {
 		e.PreventDefault()
 		a.win.Hide()
 		a.win.SetSkipTaskbar(true)
+		go trimProcessMemory()
 	}
 }
 

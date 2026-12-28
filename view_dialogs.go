@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -65,36 +66,87 @@ func (a *app) formDialog(panel ui.Element) {
 func (a *app) settingsDialog(panel ui.Element) {
 	panel.Style(a.modalAttr(), stDialogAnim, s.Width(720), s.Height(s.Percent(86)))
 	tabSig := ui.NewSignal(0)
-	dsSig, mlSig, exSig := ui.NewSignal(strings.Join(a.cfg.DatasheetPaths, "\n")), ui.NewSignal(strings.Join(a.cfg.MasterlistPaths, "\n")), ui.NewSignal(strings.Join(a.cfg.ExcludedWorkbooks, "\n"))
+	dsSig := ui.NewSignal(strings.Join(a.cfg.DatasheetPaths, "\n"))
+	npSig := ui.NewSignal(a.cfg.PDFNewPartsPath)
+	mlSig, exSig := ui.NewSignal(strings.Join(a.cfg.MasterlistPaths, "\n")), ui.NewSignal(strings.Join(a.cfg.ExcludedWorkbooks, "\n"))
 	epSig, sapSig := ui.NewSignal(a.cfg.EplanExcelPath), ui.NewSignal(a.cfg.SAPExcelPath)
 	errSig, readerSig := ui.NewSignal(""), ui.NewSignal(a.cfg.PDFReaderPath)
+	scrollState := ui.NewScrollState()
 	closeSet := func() { a.datasheetModalOpen = false; a.settingsOpenSig.Set(false) }
 
 	hrow(func() {
 		ui.Text("设置").Style(stTitle)
 		ui.Spacer()
-		a.segPill(tabSig, []string{"外观与常规", "原表与增强库", "数据手册"}, nil)
+		a.segPill(tabSig, []string{"外观与常规", "原表与增强库", "数据手册"}, func(_ int) {
+			scrollState.ScrollTo(0, 0)
+		})
 		ui.Spacer()
 		iconBtn("x", "关闭", closeSet)
 	}, s.Align(s.Center), s.Gap(10))
 	ui.Divider().Style(s.Background(func() s.Color { return a.tk().BorderSubtle }))
 
-	ui.ScrollView().Selectable().Style(s.Grow(1), s.Padding(4, 2, 4, 2)).Children(func() {
-		ui.TabPanels(tabSig,
-			func() { a.settingsGeneralTab(readerSig) },
-			func() { a.settingsExcelTab(mlSig, exSig, epSig, sapSig) },
-			func() { a.settingsDatasheetTab(dsSig) },
-		)
+	// Scroll viewport with dynamic soft top/bottom fade edges so overflowing text never clips harshly.
+	var scrollY, scrollMaxY float32
+	scrollWrap := vcol(func() {
+		ui.ScrollView().TrackScroll(scrollState).Selectable().Style(s.Grow(1), s.MinHeight(0), s.Padding(6, 4, 24, 4)).Children(func() {
+			ui.TabPanels(tabSig,
+				func() { a.settingsGeneralTab(readerSig) },
+				func() { a.settingsExcelTab(mlSig, exSig, epSig, sapSig) },
+				func() { a.settingsDatasheetTab(dsSig, npSig) },
+			)
+		})
+	}, s.Grow(1), s.MinHeight(0))
+	scrollWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		if r.W <= 0 || r.H <= 32 {
+			return
+		}
+		bg := a.tokensSig.Peek().Pane
+		if scrollY > 2 {
+			topH := min(float32(16), r.H*0.18)
+			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: topH}, ui.LinearGradient{
+				Angle: 180,
+				Stops: []ui.GradientStop{
+					{Color: bg, At: 0},
+					{Color: bg.Alpha(0.55), At: 0.45},
+					{Color: bg.Alpha(0), At: 1},
+				},
+			}, 0)
+		}
+		if scrollMaxY > 2 && scrollY < scrollMaxY-2 {
+			botH := min(float32(36), r.H*0.25)
+			p.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - botH, W: r.W, H: botH}, ui.LinearGradient{
+				Angle: 180,
+				Stops: []ui.GradientStop{
+					{Color: bg.Alpha(0), At: 0},
+					{Color: bg.Alpha(0.62), At: 0.52},
+					{Color: bg, At: 1},
+				},
+			}, 0)
+		}
 	})
+	ui.Effect(func() {
+		scrollY = scrollState.Y()
+		scrollMaxY = scrollState.MaxY()
+		_ = tabSig.Get()
+		_ = a.tokensSig.Get()
+		scrollWrap.Repaint()
+	})
+
 	ui.Show(func() bool { return errSig.Get() != "" }, func() {
 		ui.Text(errSig).Style(s.FontSize(11), s.TextColor(func() s.Color { return a.tk().DangerText }), s.Padding(6, 10), s.Radius(7), s.Background(func() s.Color { return a.tk().DangerBg }))
 	})
-	hrow(func() {
-		ui.Show(func() bool { return tabSig.Get() == 2 }, func() { a.secondaryBtn("同步手册列表", a.syncFileListAsync, 30) })
-		ui.Show(func() bool { return tabSig.Get() != 0 }, func() {
+	// Only show bottom action footer on tabs that have explicit save/sync actions (no duplicate "关闭" button).
+	ui.Show(func() bool { return tabSig.Get() != 0 }, func() {
+		hrow(func() {
+			ui.Show(func() bool { return tabSig.Get() == 2 }, func() {
+				a.secondaryBtn("浏览手册库", func() { closeSet(); a.openFileList() }, 30)
+				a.secondaryBtn("同步 NEW PARTS", func() { a.triggerPDFSync(false) }, 30)
+				a.secondaryBtn("全量同步手册", func() { a.triggerPDFSync(true) }, 30)
+			})
+			ui.Spacer()
 			a.primaryBtn("保存路径", func() {
 				enrChanged := a.saveEnrichmentSettings(epSig.Peek(), sapSig.Peek(), "")
-				if msg := a.savePathsSettings(dsSig.Peek(), mlSig.Peek(), exSig.Peek(), readerSig.Peek()); msg != "" {
+				if msg := a.savePathsSettings(dsSig.Peek(), npSig.Peek(), mlSig.Peek(), exSig.Peek(), readerSig.Peek()); msg != "" {
 					errSig.Set(msg)
 					return
 				}
@@ -102,15 +154,14 @@ func (a *app) settingsDialog(panel ui.Element) {
 					a.toast("已保存 EPLAN/SAP 路径")
 				}
 			}, 30)
-		})
-		a.secondaryBtn("关闭", closeSet, 30)
-	}, s.Justify(s.End), s.Gap(8), s.Margin(4, 0, 0, 0))
+		}, s.Align(s.Center), s.Gap(8), s.Margin(2, 0, 0, 0))
+	})
 }
 
 func (a *app) settingsGeneralTab(readerSig *ui.Signal[string]) {
 	traySig, closeTraySig := ui.NewSignal(a.cfg.TrayEnabled), ui.NewSignal(a.cfg.CloseToTray)
 	pwdOnSig, pwdSig := ui.NewSignal(a.cfg.OpenExcelPassword), ui.NewSignal(a.cfg.ExcelPassword)
-	autoSyncSig, roSig, ageSig := ui.NewSignal(float64(a.cfg.AutoSyncMinutes)), ui.NewSignal(a.cfg.ReadOnlyPDF), ui.NewSignal(float64(a.cfg.PDFIndexMaxAgeMinutes))
+	autoSyncSig, roSig, pdfHoursSig := ui.NewSignal(float64(a.cfg.AutoSyncMinutes)), ui.NewSignal(a.cfg.ReadOnlyPDF), ui.NewSignal(float64(a.cfg.PDFAutoSyncHours))
 
 	sRow := func(title string, ctrl func()) {
 		hrow(func() {
@@ -267,16 +318,18 @@ func (a *app) settingsGeneralTab(readerSig *ui.Signal[string]) {
 					}
 				}, 28)
 			}, s.Gap(8), s.Padding(8, 0))
-			sRow("索引缓存（分钟）", func() {
-				ui.NumberInput(ageSig, 0, 1440, 5).Label("索引缓存").OnChange(func() {
-					a.cfg.PDFIndexMaxAgeMinutes = int(ageSig.Peek())
+			sRow("定时同步 PDF（小时，0 关闭）", func() {
+				ui.NumberInput(pdfHoursSig, 0, 168, 1).Label("定时同步 PDF 间隔").OnChange(func() {
+					a.cfg.PDFAutoSyncHours = int(pdfHoursSig.Peek())
+					a.cfg.PDFIndexMaxAgeMinutes = a.cfg.PDFAutoSyncHours * 60
 					_ = saveConfig(a.exeDir, a.cfg)
+					a.restartPDFAutoSync()
 				}).Style(s.Width(130), s.NoShrink(true))
 			})
 			hrow(func() {
-				ui.Text(func() string { _ = a.pdfVerSig.Get(); return a.fileLibraryMeta() }).Style(a.stMeta())
-				ui.Spacer()
-				a.secondaryBtn("重建索引", func() { a.scanDatasheetsAsync(true) }, 26)
+				ui.Text(func() string { _ = a.pdfVerSig.Get(); return a.fileLibraryMeta() }).Style(a.stMeta(), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
+				a.secondaryBtn("同步 NEW PARTS", func() { a.triggerPDFSync(false) }, 26)
+				a.secondaryBtn("全量同步", func() { a.triggerPDFSync(true) }, 26)
 			}, s.Align(s.Center), s.Gap(8), s.Padding(8, 0))
 		})
 	}, s.Gap(16))
@@ -325,9 +378,41 @@ func (a *app) scaleSlider(sig *ui.Signal[float64], lo, hi, step float64, label s
 	return sl
 }
 
-func (a *app) settingsDatasheetTab(dsSig *ui.Signal[string]) {
+func (a *app) settingsDatasheetTab(dsSig, npSig *ui.Signal[string]) {
 	vcol(func() {
-		ui.Field("手册根目录（每行一条）", func() { ui.TextArea(dsSig).Style(s.Height(90)) })
+		ui.Field("手册根目录（每行一条）", func() { ui.TextArea(dsSig).Style(s.Height(84)) })
+		ui.Field("新物料手册目录（Excel 同步出现新料号时自动增量扫描）", func() {
+			ui.TextInput(npSig).Placeholder(defaultPDFNewPartsPath).Label("新物料手册目录")
+		})
+		ui.Dynamic(func() {
+			raw := cleanPathEntry(npSig.Get())
+			if raw == "" {
+				return
+			}
+			resolved := resolveConfiguredDir(a.exeDir, raw)
+			info, err := os.Stat(resolved)
+			ok := err == nil && info.IsDir()
+			dot, desc := a.tk().Danger, "NEW PARTS 目录暂不可访问："+resolved
+			if ok {
+				dot, desc = a.tk().Success, "NEW PARTS 目录已就绪："+resolved
+			}
+			hrow(func() {
+				ui.Box().Style(stSize(6, 6), s.Radius(3), s.Background(dot), s.NoShrink(true))
+				ui.Text(desc).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
+			}, s.Align(s.Center), s.Gap(6))
+		})
+		ui.Dynamic(func() {
+			rep := a.pdfSyncReportSig.Get()
+			if rep == nil {
+				return
+			}
+			a.settingsGroup("最近一次 PDF 同步", func() {
+				hrow(func() {
+					ui.Text(rep.SummaryMessage).Style(s.FontSize(11.5), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0), s.SingleLine(true)).TooltipTruncated()
+					accentLink("查看明细", func() { a.pdfSyncOpenSig.Set(true) })
+				}, s.Align(s.Center), s.Gap(8), s.Padding(9, 0))
+			})
+		})
 		ui.Dynamic(func() {
 			_ = a.pdfVerSig.Get()
 			a.settingsGroup("目录状态", func() {
@@ -482,6 +567,22 @@ func (a *app) syncDialog(panel ui.Element) {
 						formatInt(res.EnrichEplanRows), formatInt(res.EnrichSAPRows), formatInt(res.EnrichMerged)).
 						Style(stMono, s.FontSize(11), s.TextColor(s.Palette.Accent), s.Padding(6, 10), s.Radius(8), s.Background(func() s.Color { return a.tk().AccentSoft }))
 				}
+				if len(res.NewPartsPDFAdded) > 0 || len(res.NewPartsPDFUpdated) > 0 || res.NewPartsPDFNote != "" {
+					vcol(func() {
+						hrow(func() {
+							ui.Text("NEW PARTS 关联手册同步").Style(stSecLabel, s.Grow(1))
+							if len(res.NewPartsPDFAdded) > 0 || len(res.NewPartsPDFUpdated) > 0 {
+								ui.Textf("新增 %d · 更新 %d", len(res.NewPartsPDFAdded), len(res.NewPartsPDFUpdated)).
+									Style(stMono, s.FontSize(10.5), s.FontWeight(600), s.TextColor(s.Palette.Success))
+							}
+						}, s.Align(s.Center), s.Gap(6))
+						if len(res.NewPartsPDFAdded) == 0 && len(res.NewPartsPDFUpdated) == 0 && res.NewPartsPDFNote != "" {
+							ui.Text(res.NewPartsPDFNote).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Wrap(true))
+						} else {
+							a.pdfChangeRowsView(res.NewPartsPDFAdded, res.NewPartsPDFUpdated, nil, res.NewPartsPDFMatches, 140)
+						}
+					}, s.Padding(9, 11), s.Gap(6), s.Radius(9), s.Background(func() s.Color { return a.tk().Subtle }))
+				}
 				if len(res.Errors) > 0 {
 					vcol(func() {
 						for _, e := range res.Errors {
@@ -497,8 +598,178 @@ func (a *app) syncDialog(panel ui.Element) {
 			a.secondaryBtn("预览", func() { a.triggerSync(true) }, 30)
 			a.primaryBtn("执行同步", func() { a.triggerSync(false) }, 30)
 		})
-		a.secondaryBtn("关闭", closeSync, 30)
 	}, s.Justify(s.End), s.Gap(8), s.Margin(4, 0, 0, 0))
+}
+
+// pdfSyncDialog mirrors Excel's syncDialog so users can intuitively see newly synced,
+// updated, and removed PDFs and open/locate them directly.
+func (a *app) pdfSyncDialog(panel ui.Element) {
+	panel.Selectable().Style(a.modalAttr(), stDialogAnim, s.Width(640), s.MaxHeight(s.Percent(86)))
+	closePDFSync := func() { a.pdfSyncOpenSig.Set(false) }
+	modalHeader(func() string {
+		if rep := a.pdfSyncReportSig.Get(); rep != nil && rep.Mode == "new_parts" {
+			return "同步 NEW PARTS 数据手册"
+		}
+		return "同步数据手册"
+	}, closePDFSync)
+	ui.Divider().Style(s.Background(func() s.Color { return a.tk().BorderSubtle }))
+
+	ui.Dynamic(func() {
+		if a.pdfSyncRunningSig.Get() {
+			vcol(func() {
+				ui.Spinner()
+				ui.Text("正在扫描并同步数据手册…").Style(s.FontSize(13), s.FontWeight(500), s.TextColor(s.Palette.TextMuted))
+			}, stCenter, s.Gap(10), s.Padding(32))
+			return
+		}
+		if errMsg := a.pdfSyncErrSig.Get(); errMsg != "" {
+			vcol(func() {
+				ui.Text(errMsg).Style(s.FontSize(11.5), s.TextColor(func() s.Color { return a.tk().DangerText }), s.Wrap(true))
+			}, s.Padding(10), s.Radius(8), s.Background(func() s.Color { return a.tk().DangerBg }))
+			return
+		}
+		if rep := a.pdfSyncReportSig.Get(); rep != nil {
+			vcol(func() {
+				hrow(func() {
+					if ic := icon("circle-check"); ic != nil {
+						ui.Icon(ic).Style(s.FontSize(15), s.TextColor(s.Palette.Success), s.NoShrink(true))
+					}
+					ui.Text(rep.SummaryMessage).Style(s.FontSize(12.5), s.FontWeight(500), s.TextColor(s.Palette.Text), s.Wrap(true), s.Grow(1))
+				}, s.Padding(9, 12), s.Gap(8), s.Radius(9), s.Background(func() s.Color { return a.tk().Subtle }), s.Align(s.Center))
+
+				ui.Box().Style(s.Columns(s.Repeat(4, s.Fr(1))), s.GapX(8), s.GapY(8)).Children(func() {
+					for _, st := range []struct {
+						lbl, val string
+						accent   bool
+					}{
+						{"手册总数", formatInt(rep.TotalCount), false},
+						{"本次新增", fmt.Sprintf("+%d", len(rep.Added)), len(rep.Added) > 0},
+						{"内容更新", fmt.Sprintf("%d", len(rep.Updated)), len(rep.Updated) > 0},
+						{"已移除", fmt.Sprintf("%d", len(rep.Removed)), false},
+					} {
+						item := st
+						vcol(func() {
+							ui.Text(item.lbl).Style(s.FontSize(10.5), s.TextColor(func() s.Color { return a.tk().TextFaint }), s.SingleLine(true))
+							ui.Text(item.val).Style(stMono, s.FontSize(14), s.FontWeight(600), s.TextColor(func() s.Color {
+								if item.accent {
+									return a.tk().Accent
+								}
+								return a.tk().Text
+							}), s.SingleLine(true))
+						}, s.Padding(9, 12), s.Gap(2), s.Radius(9), s.Background(func() s.Color { return a.tk().Subtle }))
+					}
+				})
+
+				if len(rep.Added) == 0 && len(rep.Updated) == 0 && len(rep.Removed) == 0 {
+					hrow(func() {
+						ui.Text("所有数据手册已是最新，本次未发现新增或变更的 PDF 文件。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					}, s.Padding(12, 12), s.Radius(9), s.Background(func() s.Color { return a.tk().Subtle }), stCenter)
+				} else {
+					vcol(func() {
+						ui.Text(fmt.Sprintf("本次同步明细（新增 %d · 更新 %d · 移除 %d）", len(rep.Added), len(rep.Updated), len(rep.Removed))).Style(stSecLabel, s.Padding(0, 2))
+						a.pdfChangeRowsView(rep.Added, rep.Updated, rep.Removed, rep.MatchedNewBHS, 280)
+					}, s.Gap(6))
+				}
+			}, s.Gap(10))
+		}
+	})
+
+	hrow(func() {
+		a.secondaryBtn("浏览手册库", func() { closePDFSync(); a.openFileList() }, 30)
+		ui.Spacer()
+		ui.Show(func() bool { return !a.pdfSyncRunningSig.Get() }, func() {
+			a.secondaryBtn("快速同步 NEW PARTS", func() { a.triggerPDFSync(false) }, 30)
+			a.primaryBtn("全量同步手册", func() { a.triggerPDFSync(true) }, 30)
+		})
+	}, s.Align(s.Center), s.Gap(8), s.Margin(4, 0, 0, 0))
+}
+
+// pdfChangeRowsView renders a clean scrollable list of newly added, updated, and removed PDFs
+// with status pills, matched part tags, file size/time, and direct Open/Locate actions.
+func (a *app) pdfChangeRowsView(added, updated, removed []PDFFile, matchedBHS map[string]string, maxH float32) {
+	type changeItem struct {
+		file PDFFile
+		kind string // "added" | "updated" | "removed"
+	}
+	items := make([]changeItem, 0, len(added)+len(updated)+len(removed))
+	for _, f := range added {
+		items = append(items, changeItem{file: f, kind: "added"})
+	}
+	for _, f := range updated {
+		items = append(items, changeItem{file: f, kind: "updated"})
+	}
+	for _, f := range removed {
+		items = append(items, changeItem{file: f, kind: "removed"})
+	}
+	const maxDisplay = 150
+	overflow := 0
+	if len(items) > maxDisplay {
+		overflow = len(items) - maxDisplay
+		items = items[:maxDisplay]
+	}
+
+	ui.ScrollView().Style(s.MaxHeight(maxH), s.Radius(9),
+		s.Background(func() s.Color { return a.tk().Subtle }),
+		s.BorderWidth(1), s.BorderColor(func() s.Color { return a.tk().BorderSubtle }),
+	).Children(func() {
+		ui.Column().Dividers(a.stDiv()).Children(func() {
+			for _, it := range items {
+				f, kind := it.file, it.kind
+				badgeText := "新增"
+				badgeBg := func() s.Color { return a.tk().SuccessBg }
+				badgeFg := func() s.Color { return a.tk().SuccessText }
+				switch kind {
+				case "updated":
+					badgeText = "更新"
+					badgeBg = func() s.Color { return a.tk().AccentSoft }
+					badgeFg = func() s.Color { return a.tk().Accent }
+				case "removed":
+					badgeText = "移除"
+					badgeBg = func() s.Color { return a.tk().WarningBg }
+					badgeFg = func() s.Color { return a.tk().WarningText }
+				}
+				bhsTag := ""
+				if matchedBHS != nil {
+					bhsTag = matchedBHS[strings.ToLower(f.FullPath)]
+				}
+				subDir := filepath.Base(f.Dir)
+				hrow(func() {
+					ui.Row().Style(s.Height(18), s.Padding(0, 6), s.Radius(5), stCenter, s.NoShrink(true), s.Background(badgeBg)).Children(func() {
+						ui.Text(badgeText).Style(s.FontSize(10), s.FontWeight(600), s.LineHeight(1), s.TextColor(badgeFg), s.SingleLine(true))
+					})
+					vcol(func() {
+						ui.Text(f.Name).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.Palette.Text), s.SingleLine(true)).TooltipTruncated()
+						metaParts := []string{}
+						if bhsTag != "" {
+							metaParts = append(metaParts, "新料号 "+bhsTag)
+						}
+						if subDir != "" && subDir != "." {
+							metaParts = append(metaParts, subDir)
+						}
+						if f.Size > 0 {
+							metaParts = append(metaParts, formatFileSize(f.Size))
+						}
+						if f.ModTime > 0 {
+							metaParts = append(metaParts, formatModTime(f.ModTime))
+						}
+						ui.Text(strings.Join(metaParts, " · ")).Style(a.stMeta(), s.SingleLine(true)).TooltipTruncated()
+					}, s.Grow(1), s.MinWidth(0), s.Gap(1))
+					if kind != "removed" {
+						hrow(func() {
+							accentLink("打开", func() { a.openPDFInDefault(f.FullPath) })
+							accentLink("定位", func() { revealPDF(f.FullPath) })
+						}, s.Gap(6), s.Align(s.Center), s.NoShrink(true))
+					}
+				}, s.Padding(7, 10), s.Gap(8), s.Align(s.Center))
+			}
+			if overflow > 0 {
+				hrow(func() {
+					ui.Textf("另有 %d 份 PDF 未展开，可在「浏览手册库」中按修改时间查看全部最新手册。", overflow).
+						Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				}, s.Padding(8, 10), stCenter)
+			}
+		})
+	})
 }
 
 func (a *app) fileListDialog(panel ui.Element) {

@@ -149,10 +149,42 @@ func MachineDisplayName(code string) string {
 
 var (
 	reLoc4X      = regexp.MustCompile(`(?i)(\d{4}X)`)
+	reLoc5       = regexp.MustCompile(`(?i)^([EI])_?(\d{2})(\d)(\d{2}[A-Z]?)(?:_[A-Z0-9]+)?$`)
+	reMod6       = regexp.MustCompile(`(?i)^([EI])(\d{6})(?:_([A-Z0-9]+))?$`)
 	reLocPlus    = regexp.MustCompile(`(?i)\+([A-Z0-9_-]{2,8})`)
-	reFrameCode  = regexp.MustCompile(`(?i)^([EI])(\d{3})([A-Z0-9]{2,4})(000\d|00LP|LP)$`)
+	reFrameCode  = regexp.MustCompile(`(?i)^([EI])(\d{3})([A-Z]{2,4})(\d{3,4}|\d{2}LP|LP)$`)
 	reCabinetNum = regexp.MustCompile(`(?i)^[EI]_?(\d{2})(\d{2})X?$`)
+	reL1ElecCode = regexp.MustCompile(`(?i)^(E\d{2}[A-Z0-9_]*|SH\d{2}[A-Z0-9]{2,4}\d{2}(CC|LP)|WH\d{2}[A-Z0-9]{2,4}\d{2}(CC|LP|CA))$`)
 )
+
+// IsElectricalL1Code reports whether a Level-1 assembly is an electrical/control/cable group
+// (e.g. E030CCE, E16CC_05, E16LP_05, SH33SF00CC, WH42CO00CA, or CABLE __EX_*).
+func IsElectricalL1Code(code, desc string) bool {
+	c := strings.ToUpper(strings.TrimSpace(code))
+	d := strings.ToUpper(strings.TrimSpace(desc))
+	if reL1ElecCode.MatchString(c) {
+		return true
+	}
+	if strings.HasPrefix(d, "CABLE ") || strings.Contains(d, "CABLE _EX_") || strings.Contains(d, "CABLE EX_") ||
+		strings.Contains(d, "LOOSE ELECTRICAL") || strings.Contains(d, "CONTROL CCC") || strings.Contains(d, "INSTALLATION CABLES") {
+		return true
+	}
+	return false
+}
+
+// IsPureElectricalBomMeta reports whether the BOM header itself indicates a pure electrical/cable BOM
+// (such as external installation cables 7001.xlsx or E-Stop Beckhoff 5602.xlsx).
+func IsPureElectricalBomMeta(meta BomMeta) bool {
+	d := strings.ToUpper(strings.TrimSpace(meta.MachineDesc))
+	for _, kw := range []string{
+		"INSTALLATION CABLES", "CABLES WH", "CABLES SH", "E-STOP", "INSTALLATION MATERIAL (SHG)",
+	} {
+		if strings.Contains(d, kw) {
+			return true
+		}
+	}
+	return false
+}
 
 // IsElectricalL2Code determines whether a Level-2 group belongs to electrical scope across
 // ALL corrugated production line machines (not limited to RS).
@@ -178,6 +210,11 @@ func IsElectricalL2Code(code, desc string) bool {
 	}
 	// Fallback on description keywords when SAP uses numeric/custom L2 codes
 	d := strings.ToUpper(strings.TrimSpace(desc))
+	// External cable bundles (e.g. "CABLE EX_SP1_C4", "CABLE _EX_SF1_C4"), excluding mechanical cable ducts/chains
+	if (strings.HasPrefix(d, "CABLE ") || strings.HasPrefix(d, "CABLE_")) &&
+		!strings.HasPrefix(d, "CABLE DUCT") && !strings.HasPrefix(d, "CABLE GUID") && !strings.HasPrefix(d, "CABLE FIX") {
+		return true
+	}
 	for _, kw := range []string{
 		"ELECTRICAL", "ELECTRIC ", "ELEKTR", "CONTROL CABINET", "SWITCH CABINET",
 		"OPERATING BOX", "CONTROL PANEL", "OPERATOR BOX", "TERMINAL BOX",
@@ -213,7 +250,7 @@ func ResolveL2GroupInfo(code, fallbackDesc string, custom map[string]L2GroupInfo
 		}
 	}
 
-	// 1. Frame / Site pattern: E031RS0001, I031RS0001, E031SF0001, I031DF0001, E031HQ00LP, etc.
+	// 1. Frame / Site pattern: E031RS0001, I031RS0001, E033SF0011, I033SF0017, E036PHC001, E038DF01LP, E021AS0010, etc.
 	if m := reFrameCode.FindStringSubmatch(upper); len(m) == 5 {
 		prefix, series, mach, suffix := m[1], m[2], m[3], m[4]
 		if strings.HasSuffix(suffix, "LP") {
@@ -223,29 +260,74 @@ func ResolveL2GroupInfo(code, fallbackDesc string, custom map[string]L2GroupInfo
 				LocationFamily: fmt.Sprintf("site:%s", mach),
 				LabelZh:        "现场散件",
 				Role:           "未装配发运的现场安装电气件",
-				OrderWeight:    80,
+				OrderWeight:    180,
 				Optional:       true,
 			}
 		}
 		fam := fmt.Sprintf("frame:%s:%s:%s", series, mach, suffix)
+		// Parse numeric suffix (e.g. "0001" -> 1, "0017" -> 17) so E and I of the same unit sort together.
+		sufNum := 0
+		for _, ch := range suffix {
+			if ch >= '0' && ch <= '9' {
+				sufNum = sufNum*10 + int(ch-'0')
+			}
+		}
+		baseW := 10 + min(sufNum, 40)*2
+		// Only RS uses the classic +0400X frame location; other stations show generic "机架" unless overridden.
+		loc := "机架"
+		if mach == "RS" {
+			loc = "+0400X"
+		}
+		if prefix == "I" {
+			lbl := "机架电气辅材"
+			if mach != "RS" && isMeaningfulUnitDesc(desc) {
+				lbl = "机架辅材 · " + desc
+			}
+			return L2GroupInfo{
+				Code:           key,
+				Location:       loc + " (辅材)",
+				LocationFamily: fam,
+				LabelZh:        lbl,
+				Role:           "机架线缆、格兰头、线耳等安装辅材",
+				OrderWeight:    baseW + 1,
+				Optional:       true,
+			}
+		}
+		lbl := "机架电气件"
+		if mach != "RS" && isMeaningfulUnitDesc(desc) {
+			lbl = "机架电气 · " + desc
+		}
+		return L2GroupInfo{
+			Code:           key,
+			Location:       loc,
+			LocationFamily: fam,
+			LabelZh:        lbl,
+			Role:           "机架传感器、按钮、接线盒等电气组件",
+			OrderWeight:    baseW,
+		}
+	}
+
+	// 1b. 6-digit BHS module groups (e.g. E120020_09 / I120020_09, E150010_01 / I150010_01, E100001_01 / I100001_01)
+	if m := reMod6.FindStringSubmatch(upper); len(m) == 4 {
+		prefix, digits := m[1], m[2]
+		fam := "mod:" + digits
+		lbl := firstNonEmpty(desc, key)
 		if prefix == "I" {
 			return L2GroupInfo{
 				Code:           key,
-				Location:       "+0400X (辅材)",
+				Location:       "机架 (辅材)",
 				LocationFamily: fam,
-				LabelZh:        "机架电气辅材",
-				Role:           "机架线缆、格兰头、线耳等安装辅材",
-				OrderWeight:    15,
+				LabelZh:        lbl + " (辅材)",
+				OrderWeight:    96,
 				Optional:       true,
 			}
 		}
 		return L2GroupInfo{
 			Code:           key,
-			Location:       "+0400X",
+			Location:       "机架",
 			LocationFamily: fam,
-			LabelZh:        "机架电气件",
-			Role:           "机架传感器、按钮、接线盒等电气组件",
-			OrderWeight:    10,
+			LabelZh:        lbl,
+			OrderWeight:    95,
 		}
 	}
 
@@ -287,7 +369,7 @@ func ResolveL2GroupInfo(code, fallbackDesc string, custom map[string]L2GroupInfo
 				Location:       loc,
 				LocationFamily: "zone:" + zonePrefix + ":cabinet",
 				LabelZh:        lbl,
-				OrderWeight:    20 + int(subNum-'0'),
+				OrderWeight:    110 + int(subNum-'0'),
 			}
 		case '6':
 			lbl := fmt.Sprintf("传动/扩展柜 %s", locCode)
@@ -299,7 +381,7 @@ func ResolveL2GroupInfo(code, fallbackDesc string, custom map[string]L2GroupInfo
 				Location:       loc,
 				LocationFamily: "zone:" + zonePrefix + ":cabinet",
 				LabelZh:        lbl,
-				OrderWeight:    28 + int(subNum-'0'),
+				OrderWeight:    120 + int(subNum-'0'),
 			}
 		case '4':
 			return L2GroupInfo{
@@ -307,12 +389,12 @@ func ResolveL2GroupInfo(code, fallbackDesc string, custom map[string]L2GroupInfo
 				Location:       loc,
 				LocationFamily: "zone:" + zonePrefix + ":interface",
 				LabelZh:        "接口与特殊配置",
-				OrderWeight:    35 + int(subNum-'0'),
+				OrderWeight:    130 + int(subNum-'0'),
 				Optional:       true,
 			}
 		case '7':
 			lbl := "操作箱"
-			w := 40 + int(subNum-'0')
+			w := 140 + int(subNum-'0')
 			opt := false
 			if subNum == '2' {
 				lbl = fmt.Sprintf("操作箱辅组 %s", locCode)
@@ -335,8 +417,41 @@ func ResolveL2GroupInfo(code, fallbackDesc string, custom map[string]L2GroupInfo
 				Location:       loc,
 				LocationFamily: "zone:" + zonePrefix + ":" + string(subDigit),
 				LabelZh:        firstNonEmpty(desc, fmt.Sprintf("电气组 %s", locCode)),
-				OrderWeight:    50 + int(subNum-'0'),
+				OrderWeight:    150 + int(subNum-'0'),
 			}
+		}
+	}
+
+	// 2b. 5-digit BHS cabinet / operator panel / terminal box codes:
+	// e.g. E_02511, E_03514, E_13505, E_15511, E_15730A, E_18619, E12501_09, E15744A_01, E15945_01
+	if m := reLoc5.FindStringSubmatch(upper); len(m) == 5 {
+		prefix, zone, subDigit, tail := m[1], m[2], m[3][0], m[4]
+		locCode := zone + string(subDigit) + tail
+		loc := "+" + locCode
+		isInstall := prefix == "I"
+		customLbl := ""
+		if isMeaningfulUnitDesc(desc) && !strings.EqualFold(desc, key) {
+			customLbl = desc
+		}
+		switch subDigit {
+		case '5':
+			lbl := firstNonEmpty(customLbl, fmt.Sprintf("主电气柜 %s", locCode))
+			if isInstall {
+				lbl += " 辅材"
+			}
+			return L2GroupInfo{Code: key, Location: loc, LocationFamily: "zone:" + zone + ":cabinet", LabelZh: lbl, OrderWeight: 112}
+		case '6':
+			lbl := firstNonEmpty(customLbl, fmt.Sprintf("控制/扩展柜 %s", locCode))
+			return L2GroupInfo{Code: key, Location: loc, LocationFamily: "zone:" + zone + ":cabinet", LabelZh: lbl, OrderWeight: 122}
+		case '7':
+			lbl := firstNonEmpty(customLbl, fmt.Sprintf("操作箱 %s", locCode))
+			return L2GroupInfo{Code: key, Location: loc, LocationFamily: "zone:" + zone + ":opbox", LabelZh: lbl, OrderWeight: 142}
+		case '8':
+			lbl := firstNonEmpty(customLbl, fmt.Sprintf("现场箱 %s", locCode))
+			return L2GroupInfo{Code: key, Location: loc, LocationFamily: "zone:" + zone + ":box", LabelZh: lbl, OrderWeight: 152}
+		case '9':
+			lbl := firstNonEmpty(customLbl, fmt.Sprintf("接线盒 %s", locCode))
+			return L2GroupInfo{Code: key, Location: loc, LocationFamily: "zone:" + zone + ":tbox", LabelZh: lbl, OrderWeight: 162}
 		}
 	}
 
@@ -385,6 +500,15 @@ func labelWithFallback(base, desc string, subNum byte) string {
 		return base
 	}
 	return base
+}
+
+func isMeaningfulUnitDesc(desc string) bool {
+	u := strings.ToUpper(strings.TrimSpace(desc))
+	switch u {
+	case "", "ELECTRICAL COMPONENTS", "INSTALLATION MATERIAL", "ELECTRIC PARTS", "FRAME ELECTRICAL", "FRAME INSTALL", "SITE MATERIAL":
+		return false
+	}
+	return true
 }
 
 func firstNonEmpty(vals ...string) string {

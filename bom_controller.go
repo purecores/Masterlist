@@ -339,6 +339,19 @@ func (a *app) bomRecompute() {
 	a.bomRefreshVisibleLists()
 }
 
+func (a *app) bomResetTransientFilters() {
+	b := a.bom
+	b.groupFilter = ""
+	b.onlyUnresolved = false
+	b.catFilter = "all"
+	b.statusFilter = "diffs"
+	b.query = ""
+	b.querySig.Set("")
+	clear(b.collapsed)
+	b.selectedKeySig.Set("")
+	b.selectedCompSig.Set("")
+}
+
 func (a *app) bomRefreshVisibleLists() {
 	b := a.bom
 	q := strings.ToLower(strings.TrimSpace(b.query))
@@ -385,11 +398,12 @@ func (a *app) bomRefreshVisibleLists() {
 				continue
 			}
 			secKey := "sec:" + sec.Key
-			secExpanded := a.bomIsExpanded(secKey, true)
+			secHasContent := (sec.TemplateNode != nil && len(sec.TemplateNode.Children) > 0) || len(sec.SurplusItems) > 0
+			secExpanded := secHasContent && a.bomIsExpanded(secKey, true)
 
 			// Pre-collect child rows when expanded (or when searching, to know if this section has matching descendants)
 			var childRows []bomTreeRow
-			if secExpanded || q != "" {
+			if secHasContent && (secExpanded || q != "") {
 				if sec.TemplateNode != nil {
 					for _, ch := range sec.TemplateNode.Children {
 						a.appendReallocNodeRows(&childRows, ch, sec.L2Code, sec.Location, 1, q, catalog)
@@ -460,7 +474,7 @@ func (a *app) bomRefreshVisibleLists() {
 				Key:          secKey,
 				Kind:         "section",
 				Depth:        0,
-				Expandable:   true,
+				Expandable:   secHasContent,
 				Expanded:     secExpanded,
 				L2Code:       sec.L2Code,
 				Location:     sec.Location,
@@ -787,6 +801,7 @@ func (a *app) bomLoadFileAsync(slot, path string) {
 				a.bom.bomB = parsed
 			}
 			a.bom.templateSide = ""
+			a.bomResetTransientFilters()
 			a.bomRecompute()
 			a.toast(fmt.Sprintf("已加载 BOM %s：%s（%s · %d 行）", slot, raw.Meta.FileName, bomdiff.MachineDisplayName(parsed.Meta.MachineType), len(raw.Rows)))
 		})
@@ -875,6 +890,9 @@ func (a *app) handleWindowFileDrop(e *mygo.FileDropEvent) {
 				a.bom.demoMode = false
 			}
 			a.bom.templateSide = ""
+			if newA != nil || newB != nil {
+				a.bomResetTransientFilters()
+			}
 			a.bomRecompute()
 			if len(errMsgs) > 0 {
 				a.toast("部分文件解析失败：" + strings.Join(errMsgs, "；"))
@@ -953,6 +971,7 @@ func (a *app) bomLoadDemoData() {
 	a.bom.vcList = &vc
 	a.bom.demoMode = true
 	a.bom.templateSide = ""
+	a.bomResetTransientFilters()
 	a.bomRecompute()
 	a.toast("已加载原纸架 (RS-I C4) 示例 BOM（含 VC 选配清单）")
 }

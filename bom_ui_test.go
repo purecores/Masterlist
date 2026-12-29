@@ -399,3 +399,60 @@ func TestBomDiffThemesAndShots(t *testing.T) {
 		saveShot("bom_health_harmony.png")
 	}
 }
+
+func TestBomGroupFilterBannerChipAndReset(t *testing.T) {
+	a := newApp("", "", false)
+	a.loading = false
+	a.loadingSig.Set(false)
+	a.cfg.Theme = "light"
+	a.setColorTheme("coloros")
+
+	tr := ui.NewTester(a.view, 1360, 860)
+	tr.Frame()
+	a.openBomWorkspace()
+	a.bomLoadDemoData()
+	tr.Frame()
+
+	totalSections := len(a.bom.reallocation.Sections)
+	if totalSections < 4 {
+		t.Fatalf("expected multiple L2 groups in RS sample, got %d", totalSections)
+	}
+
+	// Simulate clicking a single L2 group in Health & VC tab -> sets groupFilter
+	a.bom.groupFilter = "E_0451X"
+	a.bom.subTabSig.Set(0)
+	a.bomRecompute()
+	tr.Frame()
+
+	// Both toolbar chip ("组: E_0451X") and inline tree notice ("显示全部分组") must be visible
+	if !tr.HasText("组: E_0451X") {
+		t.Fatalf("expected visible toolbar group filter chip '组: E_0451X'")
+	}
+	if !tr.HasText("显示全部分组") {
+		t.Fatalf("expected visible tree notice banner with '显示全部分组' link")
+	}
+
+	// Clicking '显示全部分组' restores all L2 sections
+	tr.Click("显示全部分组")
+	tr.Frame()
+	if a.bom.groupFilter != "" {
+		t.Fatalf("expected groupFilter to be cleared after clicking 显示全部分组, got %q", a.bom.groupFilter)
+	}
+	secCount := 0
+	for _, r := range a.bom.treeRowsSig.Peek() {
+		if r.Kind == "section" {
+			secCount++
+		}
+	}
+	if secCount != totalSections {
+		t.Fatalf("expected all %d sections restored, got %d", totalSections, secCount)
+	}
+
+	// Loading new demo/BOM data must also clear any stale groupFilter
+	a.bom.groupFilter = "E_0451X"
+	a.bomLoadDemoData()
+	tr.Frame()
+	if a.bom.groupFilter != "" {
+		t.Fatalf("expected loading new BOM data to reset stale groupFilter, got %q", a.bom.groupFilter)
+	}
+}

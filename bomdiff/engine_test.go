@@ -360,3 +360,109 @@ func TestRealRSBomSampleRegression(t *testing.T) {
 		t.Fatalf("expected Pass 1.5 same-family affinity to resolve co-located frame/opbox matches")
 	}
 }
+
+func TestVCvsVCInternalDiffAndAllStationGroups(t *testing.T) {
+	// 1. VC-vs-VC comparison (e.g. two SF/QF single facers):
+	// Shared L3 S-numbers must expand to leaves under KitAdaptive so an internal missing piece
+	// is NOT masked, and Pass 0 (same S-number) must pinpoint the exact culprit S-number 851221190
+	// rather than blaming a later unrelated S-number 851221352.
+	rawA := RawBomDataset{
+		Meta: BomMeta{FileName: "1701.xlsx", OrderNo: "20507692", ItemNo: "1701", MachineDesc: "QF-P C4 CONTROL"},
+		Rows: []RawBomRow{
+			{RowIndex: 1, Level: 1, Component: "SH33SF0017", Description: "GLUE UNIT"},
+			{RowIndex: 2, Level: 2, Component: "E033SF0017", Description: "Electrical components"},
+			{RowIndex: 3, Level: 3, Component: "851092001", Description: "GLUE SENSOR KIT", Qty: 1, UoM: "PC"},
+			{RowIndex: 4, Level: 4, Component: "100100", Description: "SENSOR", Qty: 2, UoM: "PC"},
+			{RowIndex: 5, Level: 2, Component: "I033SF0017", Description: "INSTALLATION MATERIAL"},
+			{RowIndex: 6, Level: 3, Component: "851092002", Description: "GLUE CABLE KIT", Qty: 1, UoM: "PC"},
+			{RowIndex: 7, Level: 4, Component: "100200", Description: "CABLE 4X1.5", Qty: 10, UoM: "M"},
+			{RowIndex: 8, Level: 1, Component: "SH33SF00CC", Description: "CONTROL"},
+			{RowIndex: 9, Level: 2, Component: "E_0151X", Description: "E_0151X"},
+			{RowIndex: 10, Level: 3, Component: "851221190", Description: "MAIN DRIVE INOVANCE DRIVE", Qty: 1, UoM: "PC"},
+			{RowIndex: 11, Level: 4, Component: "225997010", Description: "PLUG -RJ45/PROFINET", Qty: 4, UoM: "PC"},
+			{RowIndex: 12, Level: 4, Component: "225997010", Description: "PLUG -RJ45/PROFINET", Qty: 1, UoM: "PC"},
+			{RowIndex: 13, Level: 3, Component: "851221352", Description: "VACUUM PUMP CONTROLLER", Qty: 1, UoM: "PC"},
+			{RowIndex: 14, Level: 4, Component: "225997010", Description: "PLUG -RJ45/PROFINET", Qty: 2, UoM: "PC"},
+		},
+	}
+	rawB := RawBomDataset{
+		Meta: BomMeta{FileName: "1001.xlsx", OrderNo: "20507692", ItemNo: "1001", MachineDesc: "QF-P C4 CONTROL"},
+		Rows: []RawBomRow{
+			{RowIndex: 1, Level: 1, Component: "SH33SF0017", Description: "GLUE UNIT"},
+			{RowIndex: 2, Level: 2, Component: "E033SF0017", Description: "Electrical components"},
+			{RowIndex: 3, Level: 3, Component: "851092001", Description: "GLUE SENSOR KIT", Qty: 1, UoM: "PC"},
+			{RowIndex: 4, Level: 4, Component: "100100", Description: "SENSOR", Qty: 2, UoM: "PC"},
+			{RowIndex: 5, Level: 2, Component: "I033SF0017", Description: "INSTALLATION MATERIAL"},
+			{RowIndex: 6, Level: 3, Component: "851092002", Description: "GLUE CABLE KIT", Qty: 1, UoM: "PC"},
+			{RowIndex: 7, Level: 4, Component: "100200", Description: "CABLE 4X1.5", Qty: 10, UoM: "M"},
+			{RowIndex: 8, Level: 1, Component: "SH33SF00CC", Description: "CONTROL"},
+			{RowIndex: 9, Level: 2, Component: "E_0151X", Description: "E_0151X"},
+			{RowIndex: 10, Level: 3, Component: "851221190", Description: "MAIN DRIVE INOVANCE DRIVE", Qty: 1, UoM: "PC"},
+			{RowIndex: 11, Level: 4, Component: "225997010", Description: "PLUG -RJ45/PROFINET", Qty: 4, UoM: "PC"},
+			// Missing the 1x 225997010 inside 851221190!
+			{RowIndex: 12, Level: 3, Component: "851221352", Description: "VACUUM PUMP CONTROLLER", Qty: 1, UoM: "PC"},
+			{RowIndex: 13, Level: 4, Component: "225997010", Description: "PLUG -RJ45/PROFINET", Qty: 2, UoM: "PC"},
+		},
+	}
+
+	bomA := ParseBomDataset(rawA, nil)
+	bomB := ParseBomDataset(rawB, nil)
+	if bomA.SourceStyle != StyleVCHierarchy || bomB.SourceStyle != StyleVCHierarchy {
+		t.Fatalf("expected both VC hierarchy, got %s / %s", bomA.SourceStyle, bomB.SourceStyle)
+	}
+
+	// Verify E033SF0017 & I033SF0017 share the same LocationFamily and inherit L1 unit description
+	e17 := ResolveL2GroupInfo("E033SF0017", "GLUE UNIT", nil)
+	i17 := ResolveL2GroupInfo("I033SF0017", "GLUE UNIT", nil)
+	if e17.LocationFamily != i17.LocationFamily || e17.LocationFamily != "frame:033:SF:0017" {
+		t.Fatalf("expected matching SF0017 frame families, got %q vs %q", e17.LocationFamily, i17.LocationFamily)
+	}
+	// Verify 5-digit cabinet/opbox/tbox and 6-digit module resolution
+	if g := ResolveL2GroupInfo("E_02511", "", nil); g.Location != "+02511" || g.LocationFamily != "zone:02:cabinet" {
+		t.Fatalf("unexpected E_02511 info: %+v", g)
+	}
+	if g := ResolveL2GroupInfo("E_15730A", "", nil); g.Location != "+15730A" || g.LocationFamily != "zone:15:opbox" {
+		t.Fatalf("unexpected E_15730A info: %+v", g)
+	}
+	if eMod, iMod := ResolveL2GroupInfo("E120020_09", "SCORER", nil), ResolveL2GroupInfo("I120020_09", "SCORER", nil); eMod.LocationFamily != iMod.LocationFamily {
+		t.Fatalf("expected E120020_09 & I120020_09 to share family, got %q vs %q", eMod.LocationFamily, iMod.LocationFamily)
+	}
+
+	realloc := ReallocateToTemplate(bomA, bomB, "A", DefaultReallocationOptions(), nil)
+	if len(realloc.Sections) != 3 {
+		t.Fatalf("expected 3 electrical sections (E033SF0017, I033SF0017, E_0151X), got %d", len(realloc.Sections))
+	}
+	if realloc.Summary.ShortageRowCount != 1 {
+		t.Fatalf("VC-vs-VC KitAdaptive must catch internal shortage=1 inside 851221190, got %d", realloc.Summary.ShortageRowCount)
+	}
+	// Verify the shortage is attributed specifically to 851221190, NOT 851221352!
+	for _, sec := range realloc.Sections {
+		if sec.L2Code != "E_0151X" || sec.TemplateNode == nil {
+			continue
+		}
+		for _, ch := range sec.TemplateNode.Children {
+			if ch.Component == "851221190" && ch.SubtreeShortageCount != 1 {
+				t.Fatalf("expected culprit S-number 851221190 to carry shortage=1, got %d", ch.SubtreeShortageCount)
+			}
+			if ch.Component == "851221352" && ch.SubtreeShortageCount != 0 {
+				t.Fatalf("expected intact S-number 851221352 to have shortage=0, got %d", ch.SubtreeShortageCount)
+			}
+		}
+	}
+
+	// 2. Verify 2-level flat electrical BOM (e.g. E-Stop Beckhoff 5602.xlsx) produces non-empty sections & leaves
+	flatRaw := RawBomDataset{
+		Meta: BomMeta{FileName: "5602.xlsx", MachineDesc: "E-Stop Beckhoff"},
+		Rows: []RawBomRow{
+			{RowIndex: 1, Level: 1, Component: "E030CCE", Description: "CONTROL", Qty: 1, UoM: "PC"},
+			{RowIndex: 2, Level: 2, Component: "251300010", Description: "MODULE 8DI", Qty: 3, UoM: "PC"},
+			{RowIndex: 3, Level: 2, Component: "851177627", Description: "CPU 1510SP", Qty: 1, UoM: "PC"},
+		},
+	}
+	flatBom := ParseBomDataset(flatRaw, nil)
+	flatRealloc := ReallocateToTemplate(flatBom, flatBom, "A", DefaultReallocationOptions(), nil)
+	if len(flatRealloc.Sections) != 1 || flatRealloc.Summary.TotalTemplateLeaves != 2 || flatRealloc.Summary.FulfillmentRate != 100 {
+		t.Fatalf("expected 2-level flat E-Stop BOM to produce 1 section / 2 leaves / 100%%, got secs=%d leaves=%d rate=%.1f",
+			len(flatRealloc.Sections), flatRealloc.Summary.TotalTemplateLeaves, flatRealloc.Summary.FulfillmentRate)
+	}
+}

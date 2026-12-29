@@ -159,6 +159,7 @@ func roundMoney(v float64) float64 {
 func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *ParsedBom {
 	var roots []*BomTreeNode
 	var stack []*BomTreeNode
+	pureElecBom := IsPureElectricalBomMeta(raw.Meta)
 
 	for _, row := range raw.Rows {
 		for len(stack) > 0 && stack[len(stack)-1].Level >= row.Level {
@@ -166,11 +167,12 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 		}
 
 		ancestorPath := make([]string, len(stack))
-		var l1Group, l2Group, l2Desc string
+		var l1Group, l1Desc, l2Group, l2Desc string
 		for i, anc := range stack {
 			ancestorPath[i] = anc.Component
 			if anc.Level == 1 {
 				l1Group = anc.Component
+				l1Desc = anc.Description
 			}
 			if anc.Level == 2 {
 				l2Group = anc.Component
@@ -179,6 +181,7 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 		}
 		if row.Level == 1 {
 			l1Group = row.Component
+			l1Desc = row.Description
 		}
 		if row.Level == 2 {
 			l2Group = row.Component
@@ -186,7 +189,9 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 		}
 		isElec := false
 		if l2Group != "" {
-			isElec = IsElectricalL2Code(l2Group, l2Desc)
+			isElec = IsElectricalL2Code(l2Group, l2Desc) || pureElecBom || IsElectricalL1Code(l1Group, l1Desc)
+		} else if row.Level == 1 {
+			isElec = pureElecBom || IsElectricalL1Code(l1Group, l1Desc)
 		}
 
 		node := &BomTreeNode{
@@ -207,6 +212,38 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 		stack = append(stack, node)
 	}
 
+	// Support 2-level flat electrical/cable BOMs (e.g. E-Stop Beckhoff 5602.xlsx or 7001.xlsx SHG cable BOM)
+	// where an electrical L1 node holds direct leaf components at Level 2 instead of L2 sub-groups.
+	var syntheticL1Groups []*BomTreeNode
+	l1DescByCode := make(map[string]string, len(roots))
+	for _, r := range roots {
+		if r.Level == 1 {
+			l1DescByCode[r.Component] = r.Description
+		}
+		if r.Level == 1 && r.IsElectrical && len(r.Children) > 0 {
+			hasSubGroups := false
+			directLeafCount := 0
+			for _, ch := range r.Children {
+				if len(ch.Children) > 0 || IsElectricalL2Code(ch.Component, "") {
+					hasSubGroups = true
+				} else {
+					directLeafCount++
+				}
+			}
+			// Promote direct L2 leaf rows under this L1 container when the L1 acts directly as the group
+			if directLeafCount > 0 && (!hasSubGroups || directLeafCount >= len(r.Children)/2) {
+				r.L2Group = r.Component
+				syntheticL1Groups = append(syntheticL1Groups, r)
+				for _, ch := range r.Children {
+					if len(ch.Children) == 0 && !IsElectricalL2Code(ch.Component, "") {
+						ch.L2Group = r.Component
+						ch.IsElectrical = true
+					}
+				}
+			}
+		}
+	}
+
 	var elecRows, mechRows, elecL3Total, elecL3WithChildren int
 	var l2Nodes []*BomTreeNode
 	var l2Codes []string
@@ -221,7 +258,7 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 				mechRows++
 			}
 		}
-		if n.Level == 2 {
+		if n.Level == 2 && n.L2Group != n.L1Group {
 			l2Nodes = append(l2Nodes, n)
 			l2Codes = append(l2Codes, n.Component)
 		}
@@ -238,6 +275,10 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 	for _, r := range roots {
 		finalize(r)
 	}
+	for _, sL1 := range syntheticL1Groups {
+		l2Nodes = append(l2Nodes, sL1)
+		l2Codes = append(l2Codes, sL1.Component)
+	}
 
 	style := StyleHybrid
 	if elecL3Total > 0 {
@@ -253,9 +294,10 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 	for _, node := range l2Nodes {
 		leafRowCount, sNumberCount := 0, 0
 		uniqueLeaves := make(map[string]struct{})
+		isSynthL1 := node.Level == 1 && node.L2Group == node.Component
 		var walkDesc func(*BomTreeNode)
 		walkDesc = func(n *BomTreeNode) {
-			if n.Level >= 3 {
+			if n.Level >= 3 || (isSynthL1 && n.Level == 2 && n.L2Group == node.Component) {
 				if len(n.Children) == 0 {
 					leafRowCount++
 					uniqueLeaves[n.Component] = struct{}{}
@@ -269,10 +311,16 @@ func ParseBomDataset(raw RawBomDataset, customGroups map[string]L2GroupInfo) *Pa
 		}
 		walkDesc(node)
 
-		info := ResolveL2GroupInfo(node.Component, node.Description, customGroups)
+		effDesc := node.Description
+		if !isMeaningfulUnitDesc(effDesc) && node.L1Group != "" {
+			if ld := l1DescByCode[node.L1Group]; isMeaningfulUnitDesc(ld) {
+				effDesc = ld
+			}
+		}
+		info := ResolveL2GroupInfo(node.Component, effDesc, customGroups)
 		l2Groups = append(l2Groups, L2GroupSummary{
 			Code:            node.Component,
-			Description:     node.Description,
+			Description:     effDesc,
 			L1Group:         node.L1Group,
 			IsElectrical:    node.IsElectrical,
 			Location:        info.Location,
@@ -390,6 +438,10 @@ func scopeMatchesNode(node *BomTreeNode, scope ComparisonScope, selectedL2 []str
 	return true
 }
 
+func isEvalContentNode(n *BomTreeNode) bool {
+	return n.Level >= 3 || (n.Level == 2 && n.L2Group != "" && n.L2Group == n.L1Group && len(n.Children) == 0)
+}
+
 func collectParentAssemblies(roots []*BomTreeNode, scope ComparisonScope, selectedL2 []string) map[string]bool {
 	out := make(map[string]bool)
 	var walk func(*BomTreeNode)
@@ -403,6 +455,85 @@ func collectParentAssemblies(roots []*BomTreeNode, scope ComparisonScope, select
 	}
 	for _, r := range roots {
 		walk(r)
+	}
+	return out
+}
+
+// collectParentLeafBags builds the canonical leaf-quantity bag per parent S-number occurrence
+// so KitAdaptive can verify whether a shared S-number has identical children on both sides.
+func collectParentLeafBags(roots []*BomTreeNode, scope ComparisonScope, selectedL2 []string, subs *subResolver) map[string][]map[string]float64 {
+	out := make(map[string][]map[string]float64)
+	var gatherLeaves func(*BomTreeNode, map[string]float64)
+	gatherLeaves = func(n *BomTreeNode, bag map[string]float64) {
+		if len(n.Children) == 0 {
+			c, _ := subs.resolve(n.Component)
+			bag[c] = roundQty(bag[c] + n.Qty)
+			return
+		}
+		for _, ch := range n.Children {
+			gatherLeaves(ch, bag)
+		}
+	}
+	var walk func(*BomTreeNode)
+	walk = func(n *BomTreeNode) {
+		if n.Level >= 3 && len(n.Children) > 0 && scopeMatchesNode(n, scope, selectedL2) {
+			bag := make(map[string]float64)
+			gatherLeaves(n, bag)
+			out[n.Component] = append(out[n.Component], bag)
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	for _, r := range roots {
+		walk(r)
+	}
+	return out
+}
+
+// buildAdaptiveIntactKits returns the set of shared S-numbers that are safe to keep intact
+// in KitAdaptive mode:
+//   - Only active when at least one side is StyleEplanFlat (EPLAN vs VC) or forceKitAware is true;
+//     when comparing two VC BOMs (VC vs VC), L3 S-numbers are functional containers whose internal
+//     components may differ across machine orders, so they must always expand to leaves.
+//   - Even in EPLAN vs VC, if a shared S-number has different leaf multisets between A and B,
+//     it auto-explodes so internal differences are never silently masked.
+func buildAdaptiveIntactKits(bomA, bomB *ParsedBom, scope ComparisonScope, selectedL2 []string, subs *subResolver, forceKitAware bool) map[string]bool {
+	out := make(map[string]bool)
+	if bomA == nil || bomB == nil {
+		return out
+	}
+	hasEplan := bomA.SourceStyle == StyleEplanFlat || bomB.SourceStyle == StyleEplanFlat
+	if !hasEplan && !forceKitAware {
+		return out
+	}
+	bagsA := collectParentLeafBags(bomA.Tree, scope, selectedL2, subs)
+	bagsB := collectParentLeafBags(bomB.Tree, scope, selectedL2, subs)
+	for code, listA := range bagsA {
+		listB, ok := bagsB[code]
+		if !ok {
+			continue
+		}
+		// Keep intact only if all occurrences of this kit across A and B have matching leaf bags.
+		ref := listA[0]
+		identical := true
+		for _, b := range listA[1:] {
+			if !groupMapsEqual(ref, b) {
+				identical = false
+				break
+			}
+		}
+		if identical {
+			for _, b := range listB {
+				if !groupMapsEqual(ref, b) {
+					identical = false
+					break
+				}
+			}
+		}
+		if identical {
+			out[code] = true
+		}
 	}
 	return out
 }
@@ -486,7 +617,7 @@ func extractItems(
 
 	var walk func(*BomTreeNode, string)
 	walk = func(n *BomTreeNode, activeSourceKit string) {
-		if n.Level >= 3 && scopeMatchesNode(n, opts.Scope, opts.SelectedL2Groups) {
+		if isEvalContentNode(n) && scopeMatchesNode(n, opts.Scope, opts.SelectedL2Groups) {
 			switch kitMode {
 			case KitPreserveEplanL3:
 				// Legacy mode: never split EPLAN L3 S-numbers
@@ -500,8 +631,8 @@ func extractItems(
 				}
 			case KitAdaptive:
 				// Smart adaptive mode (Pain Point 1 fix):
-				// Keep S-numbers intact ONLY when shared by both BOMs (or in kit-aware mode);
-				// unmatched single-sided EPLAN/VC kits auto-explode to leaves with SourceKit provenance!
+				// Keep S-numbers intact ONLY when verified identical on both sides in EPLAN-vs-VC
+				// (or kit-aware mode); VC-vs-VC and unmatched/modified kits auto-explode to leaves!
 				if len(n.Children) > 0 && sharedKits[n.Component] && (selfIsEplan || counterpartEplanSNumbers[n.Component] || opts.Mode == ModeKitAware) {
 					emit(n, true, "")
 					return
@@ -583,19 +714,14 @@ func CompareBoms(bomA, bomB *ParsedBom, opts ComparisonOptions, catalog CatalogL
 		opts.KitHandling = KitAdaptive
 	}
 
-	parentsA := collectParentAssemblies(bomA.Tree, opts.Scope, opts.SelectedL2Groups)
-	parentsB := collectParentAssemblies(bomB.Tree, opts.Scope, opts.SelectedL2Groups)
-	sharedKitSet := make(map[string]bool)
-	var sharedKitList []string
-	for code := range parentsA {
-		if parentsB[code] {
-			sharedKitSet[code] = true
-			sharedKitList = append(sharedKitList, code)
-		}
+	subs := buildSubResolver(opts.Substitutes, opts.ApplySubstitutes)
+	sharedKitSet := buildAdaptiveIntactKits(bomA, bomB, opts.Scope, opts.SelectedL2Groups, subs, opts.Mode == ModeKitAware)
+	sharedKitList := make([]string, 0, len(sharedKitSet))
+	for code := range sharedKitSet {
+		sharedKitList = append(sharedKitList, code)
 	}
 	slices.Sort(sharedKitList)
 
-	subs := buildSubResolver(opts.Substitutes, opts.ApplySubstitutes)
 	eplanA := collectEplanL3SNumbers(bomA, opts.Scope, opts.SelectedL2Groups)
 	eplanB := collectEplanL3SNumbers(bomB, opts.Scope, opts.SelectedL2Groups)
 
@@ -785,14 +911,7 @@ func CompareBoms(bomA, bomB *ParsedBom, opts ComparisonOptions, catalog CatalogL
 	// Per-L2 group matrix across full scope (unfiltered by SelectedL2Groups)
 	grpOpts := opts
 	grpOpts.SelectedL2Groups = nil
-	allParentsA := collectParentAssemblies(bomA.Tree, grpOpts.Scope, nil)
-	allParentsB := collectParentAssemblies(bomB.Tree, grpOpts.Scope, nil)
-	allShared := make(map[string]bool)
-	for code := range allParentsA {
-		if allParentsB[code] {
-			allShared[code] = true
-		}
-	}
+	allShared := buildAdaptiveIntactKits(bomA, bomB, grpOpts.Scope, nil, subs, grpOpts.Mode == ModeKitAware)
 	allEplanA := collectEplanL3SNumbers(bomA, grpOpts.Scope, nil)
 	allEplanB := collectEplanL3SNumbers(bomB, grpOpts.Scope, nil)
 	allItemsA := extractItems(bomA, grpOpts, allShared, allEplanB, subs)
@@ -971,18 +1090,27 @@ func ReallocateToTemplate(
 		return true
 	}
 
-	// Collect shared parent assemblies for KitAdaptive
-	tplParents := collectParentAssemblies(templateBom.Tree, opts.Scope, nil)
-	srcParents := collectParentAssemblies(sourceBom.Tree, opts.Scope, nil)
-	sharedParents := make(map[string]bool)
-	for code := range tplParents {
-		if srcParents[code] {
-			sharedParents[code] = true
-		}
-	}
+	// Collect verified identical shared kits for KitAdaptive (ONLY active when at least one side
+	// is StyleEplanFlat; in VC-vs-VC comparisons, L3 S-numbers expand to leaves so internal diffs
+	// inside shared S-numbers are never masked).
+	sharedParents := buildAdaptiveIntactKits(templateBom, sourceBom, opts.Scope, nil, subs, false)
 
 	sourceIsEplan := sourceBom.SourceStyle == StyleEplanFlat
 	templateIsEplan := templateBom.SourceStyle == StyleEplanFlat
+	eplanTplSNumbers := collectEplanL3SNumbers(templateBom, opts.Scope, nil)
+
+	// Map each L2 group code to its enriched description (inheriting L1 unit description when L2 is generic)
+	l2DescMap := make(map[string]string, len(templateBom.L2Groups)+len(sourceBom.L2Groups))
+	for _, g := range sourceBom.L2Groups {
+		if g.Description != "" {
+			l2DescMap[g.Code] = g.Description
+		}
+	}
+	for _, g := range templateBom.L2Groups {
+		if g.Description != "" {
+			l2DescMap[g.Code] = g.Description
+		}
+	}
 
 	type poolEntry struct {
 		id                 string
@@ -1014,13 +1142,23 @@ func ReallocateToTemplate(
 	sourceL2Meta := make(map[string]l2MetaInfo)
 	sourceIntactKits := make(map[string]bool)
 
+	isGroupSectionNode := func(n *BomTreeNode) bool {
+		if n.Level == 1 && n.L2Group == n.Component {
+			return true
+		}
+		if n.Level == 2 && n.L2Group != n.L1Group {
+			return true
+		}
+		return false
+	}
+
 	var collectSource func(*BomTreeNode, string)
 	collectSource = func(n *BomTreeNode, activeKit string) {
-		if n.Level == 2 && scopeOK(n.IsElectrical) {
+		if isGroupSectionNode(n) && scopeOK(n.IsElectrical) {
 			if _, exists := sourceL2Meta[n.Component]; !exists {
 				sourceL2Meta[n.Component] = l2MetaInfo{
 					l1Group:      n.L1Group,
-					desc:         n.Description,
+					desc:         firstNonEmpty(l2DescMap[n.Component], n.Description),
 					isElectrical: n.IsElectrical,
 					rowIndex:     n.RowIndex,
 				}
@@ -1033,20 +1171,20 @@ func ReallocateToTemplate(
 			case KitPreserveEplanL3:
 				isIntactUnit = sourceIsEplan && n.Level == 3
 			case KitAdaptive:
-				// Only keep S-numbers intact when the template BOM also contains the same S-number
-				isIntactUnit = len(n.Children) > 0 && sharedParents[n.Component] && (sourceIsEplan || n.Level == 3)
+				// Only keep S-numbers intact when EPLAN-vs-VC AND verified identical on both sides
+				isIntactUnit = len(n.Children) > 0 && sharedParents[n.Component] && (sourceIsEplan || eplanTplSNumbers[n.Component])
 			case KitFullExplode:
 				isIntactUnit = false
 			}
 		}
-		isLeaf := n.Level >= 3 && len(n.Children) == 0 && n.L2Group != "" && scopeOK(n.IsElectrical)
+		isLeaf := isEvalContentNode(n) && len(n.Children) == 0 && n.L2Group != "" && scopeOK(n.IsElectrical)
 
 		if isIntactUnit || isLeaf {
 			if isIntactUnit && len(n.Children) > 0 {
 				sourceIntactKits[n.Component] = true
 			}
 			canonical, _ := subs.resolve(n.Component)
-			info := ResolveL2GroupInfo(n.L2Group, sourceL2Meta[n.L2Group].desc, opts.CustomGroupMapping)
+			info := ResolveL2GroupInfo(n.L2Group, firstNonEmpty(l2DescMap[n.L2Group], sourceL2Meta[n.L2Group].desc), opts.CustomGroupMapping)
 			var kids []*BomTreeNode
 			if isIntactUnit {
 				kids = n.Children
@@ -1107,7 +1245,7 @@ func ReallocateToTemplate(
 			kids[i] = cloneNode(ch, insideBundled || isIntact)
 		}
 
-		isEval := !insideBundled && (isIntact || (n.Level >= 3 && len(kids) == 0))
+		isEval := !insideBundled && (isIntact || (isEvalContentNode(n) && len(kids) == 0))
 		status := ReallocGroupParent
 		need := 0.0
 		shortage := 0.0
@@ -1142,13 +1280,27 @@ func ReallocateToTemplate(
 
 	var collectTemplateL2 func(*BomTreeNode)
 	collectTemplateL2 = func(n *BomTreeNode) {
-		if n.Level == 2 && scopeOK(n.IsElectrical) {
+		if isGroupSectionNode(n) && scopeOK(n.IsElectrical) {
 			key := n.Component
 			if _, exists := templateL2Map[key]; exists {
 				key = fmt.Sprintf("%s#%d", n.Component, n.RowIndex)
 			}
-			templateL2Map[key] = cloneNode(n, false)
-			return
+			if n.Level == 1 && n.L2Group == n.Component {
+				// Synthetic L1 group: only clone direct leaves belonging to this L1;
+				// any real L2 sub-groups underneath are visited separately below.
+				synth := *n
+				var directOrig []*BomTreeNode
+				for _, ch := range n.Children {
+					if ch.L2Group == n.Component {
+						directOrig = append(directOrig, ch)
+					}
+				}
+				synth.Children = directOrig
+				templateL2Map[key] = cloneNode(&synth, false)
+			} else {
+				templateL2Map[key] = cloneNode(n, false)
+				return
+			}
 		}
 		for _, ch := range n.Children {
 			collectTemplateL2(ch)
@@ -1167,10 +1319,18 @@ func ReallocateToTemplate(
 
 	type allocPass int
 	const (
-		passSameGroup allocPass = iota
+		passSameSNumber allocPass = iota
+		passSameGroup
 		passSameFamily
 		passCrossGroup
 	)
+
+	leafTopKit := func(leaf *ReallocatedNode) string {
+		if len(leaf.AncestorPath) >= 3 {
+			return leaf.AncestorPath[2]
+		}
+		return ""
+	}
 
 	allocateFromPool := func(leaf *ReallocatedNode, pass allocPass) {
 		remNeed := roundQty(leaf.NeedQty - leaf.AllocatedQty)
@@ -1185,6 +1345,13 @@ func ReallocateToTemplate(
 		if leafFam == "" {
 			leafFam = ResolveL2GroupInfo(leaf.L2Group, "", opts.CustomGroupMapping).LocationFamily
 		}
+		topKit := ""
+		if pass == passSameSNumber {
+			topKit = leafTopKit(leaf)
+			if topKit == "" {
+				return
+			}
+		}
 		for _, entry := range candidates {
 			if entry.remainingQty <= eps {
 				continue
@@ -1192,6 +1359,10 @@ func ReallocateToTemplate(
 			sameGroup := entry.l2Group == leaf.L2Group
 			sameFamily := !sameGroup && leafFam != "" && entry.l2Family == leafFam
 			switch pass {
+			case passSameSNumber:
+				if !sameGroup || entry.sourceKit != topKit {
+					continue
+				}
 			case passSameGroup:
 				if !sameGroup {
 					continue
@@ -1227,6 +1398,10 @@ func ReallocateToTemplate(
 		}
 	}
 
+	// Pass 0: Exact same L2 group + same parent S-number (pinpoints the exact culprit S-number in VC-vs-VC diffs)
+	for _, leaf := range templateLeaves {
+		allocateFromPool(leaf, passSameSNumber)
+	}
 	// Pass 1: Strict same L2 group
 	for _, leaf := range templateLeaves {
 		allocateFromPool(leaf, passSameGroup)
@@ -1297,7 +1472,7 @@ func ReallocateToTemplate(
 			}
 			return
 		}
-		if n.IsIntactSNumber || (n.Level >= 3 && len(n.Children) == 0) {
+		if n.IsIntactSNumber || (isEvalContentNode(&n.BomTreeNode) && len(n.Children) == 0) {
 			n.SubtreeLeafCount = 1
 			n.SubtreeFullMatchCount = 0
 			n.SubtreeSameFamilyCount = 0
@@ -1432,8 +1607,10 @@ func ReallocateToTemplate(
 		if tNode != nil {
 			l2Code = tNode.Component
 			l1Group = tNode.L1Group
-			desc = tNode.Description
+			desc = firstNonEmpty(l2DescMap[l2Code], tNode.Description)
 			isElec = tNode.IsElectrical
+		} else {
+			desc = firstNonEmpty(l2DescMap[l2Code], desc)
 		}
 		info := ResolveL2GroupInfo(l2Code, desc, opts.CustomGroupMapping)
 		surplus := surplusByL2[l2Code]
@@ -1531,7 +1708,7 @@ func BuildSAPAutoSubstitutes(catalog CatalogLookup, bomA, bomB *ParsedBom, scope
 		set := make(map[string]bool)
 		var walk func(*BomTreeNode)
 		walk = func(n *BomTreeNode) {
-			if n.Level >= 3 && scopeMatchesNode(n, scope, nil) {
+			if isEvalContentNode(n) && scopeMatchesNode(n, scope, nil) {
 				set[n.Component] = true
 			}
 			for _, ch := range n.Children {

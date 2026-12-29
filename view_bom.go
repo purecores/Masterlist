@@ -283,8 +283,9 @@ func (a *app) bomKpiStrip() {
 			return fmt.Sprintf("%.1f%% · %s", a.bom.reallocation.Summary.FulfillmentRate, valueOr(mCode, "LINE"))
 		}, func() s.Color { return a.tk().SuccessText }, func() {
 			a.bom.onlyUnresolved = false
+			a.bom.groupFilter = ""
 			a.bom.subTabSig.Set(0)
-			a.bomRefreshVisibleLists()
+			a.bomRecompute()
 		})
 
 		kpi("核心器件冲突", func() string {
@@ -453,22 +454,46 @@ func (a *app) bomSubToolbar() {
 			})
 		})
 
+		// Active 2-level group filter chip (always visible & one-click clearable so groups never appear "missing")
+		ui.Show(func() bool { _ = a.bom.verSig.Get(); return a.bom.groupFilter != "" }, func() {
+			ui.ButtonBase().Label("清除分组筛选").Tooltip("当前仅显示该 2 层级组，点击恢复显示全部组").OnClick(func() {
+				a.bom.groupFilter = ""
+				a.bomRecompute()
+			}).Style(
+				s.Height(34), s.Padding(0, 10), s.Gap(5), s.Radius(func() float32 { return a.tk().ControlRadius }),
+				s.Align(s.Center), s.NoShrink(true),
+				s.Background(func() s.Color { return a.tk().AccentSoft }),
+				s.BorderWidth(1), s.BorderColor(func() s.Color { return a.tk().AccentBorder }),
+				s.TextColor(func() s.Color { return a.tk().Accent }),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			).Children(func() {
+				ui.Text(func() string { _ = a.bom.verSig.Get(); return "组: " + a.bom.groupFilter }).Style(
+					stMono, s.FontSize(11.5), s.FontWeight(600), s.SingleLine(true),
+				)
+				if ic := icon("x"); ic != nil {
+					ui.Icon(ic).Style(s.FontSize(11))
+				}
+			})
+		})
+
 		// Algorithm & Filter Options Popover button
 		optBtn := ui.ButtonBase().Label("对比策略与筛选").OnClick(func() {
 			a.bom.optPopOpenSig.Set(!a.bom.optPopOpenSig.Peek())
-		}).Style(
-			s.Height(34), s.Padding(0, 11), s.Gap(5), s.Radius(func() float32 { return a.tk().ControlRadius }),
-			s.Align(s.Center), s.NoShrink(true),
-			s.Background(func() s.Color {
-				_ = a.bom.verSig.Get()
-				if a.bom.groupFilter != "" || a.bom.hideConfirmed {
-					return a.tk().AccentSoft
-				}
-				return a.tk().Subtle
-			}),
-			stBorder(1, s.Palette.Border), s.TextColor(s.Palette.Text),
-			s.Hover(s.Background(s.Palette.SurfaceHover)),
-		).Children(func() {
+		}).Style(s.Dynamic(func() s.Attr {
+			_ = a.bom.verSig.Get()
+			tk := a.tk()
+			active := a.bom.groupFilter != "" || a.bom.hideConfirmed
+			bg, bd, fg := tk.Subtle, tk.Border, tk.Text
+			if active {
+				bg, bd, fg = tk.AccentSoft, tk.AccentBorder, tk.Accent
+			}
+			return s.Of(
+				s.Height(34), s.Padding(0, 11), s.Gap(5), s.Radius(tk.ControlRadius),
+				s.Align(s.Center), s.NoShrink(true),
+				s.Background(bg), stBorder(1, bd), s.TextColor(fg),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			)
+		})).Children(func() {
 			if ic := icon("sliders-horizontal"); ic != nil {
 				ui.Icon(ic).Style(s.FontSize(13))
 			}
@@ -649,6 +674,29 @@ func (a *app) bomReallocTreeView() {
 		s.Background(func() s.Color { return a.tk().Subtle }),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return a.tk().BorderSubtle }))
 
+	// Active group-filter notice banner inside Reallocation Tree so users always know why other groups are hidden
+	ui.Show(func() bool { _ = a.bom.verSig.Get(); return a.bom.groupFilter != "" }, func() {
+		hrow(func() {
+			ui.Text(func() string {
+				_ = a.bom.verSig.Get()
+				total := 0
+				if a.bom.reallocation != nil {
+					total = len(a.bom.reallocation.Sections)
+				}
+				if total > 1 {
+					return fmt.Sprintf("当前仅显示 2 层级组 %s（共 %d 个电气组，其余 %d 个组已按筛选隐藏）", a.bom.groupFilter, total, total-1)
+				}
+				return "当前已按 2 层级组筛选：" + a.bom.groupFilter
+			}).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(s.Palette.Accent), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+			accentLink("显示全部分组", func() {
+				a.bom.groupFilter = ""
+				a.bomRecompute()
+			})
+		}, s.Height(32), s.NoShrink(true), s.Padding(0, 16), s.Gap(8), s.Align(s.Center),
+			s.Background(func() s.Color { return a.tk().AccentSoft }),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return a.tk().BorderSubtle }))
+	})
+
 	ui.Show(func() bool { return len(a.bom.treeRowsSig.Get()) == 0 }, func() {
 		vcol(func() { emptyState("circle-check", "当前筛选条件下无未核销差异") }, s.Grow(1), stCenter)
 	}, func() {
@@ -666,17 +714,25 @@ func (a *app) bomReallocTreeView() {
 
 func (a *app) bomTreeRowItem(r bomTreeRow, row ui.ListRow) {
 	if r.Kind == "section" {
-		ui.ButtonBase().Label(r.L2Code + " " + r.LabelZh).OnClick(func() { a.bomToggleExpand(r.Key, r.Expanded) }).Style(
+		ui.ButtonBase().Label(r.L2Code + " " + r.LabelZh).OnClick(func() {
+			if r.Expandable {
+				a.bomToggleExpand(r.Key, r.Expanded)
+			}
+		}).Style(
 			s.Height(34), s.Margin(1, 8), s.Padding(0, 10), s.Radius(8), s.Align(s.Center), s.Gap(8),
 			s.Background(func() s.Color { return a.tk().Subtle }),
 			s.Hover(s.Background(s.Palette.SurfaceHover)),
 		).Children(func() {
-			chIcon := "chevron-right"
-			if r.Expanded {
-				chIcon = "chevron-down"
-			}
-			if ic := icon(chIcon); ic != nil {
-				ui.Icon(ic).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+			if r.Expandable {
+				chIcon := "chevron-right"
+				if r.Expanded {
+					chIcon = "chevron-down"
+				}
+				if ic := icon(chIcon); ic != nil {
+					ui.Icon(ic).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+				}
+			} else {
+				ui.Box().Style(stSize(12, 12), s.NoShrink(true))
 			}
 			ui.Text(r.L2Code).Style(stMono, s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Palette.Text), s.SingleLine(true), s.NoShrink(true))
 			ui.Text(r.LabelZh).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
@@ -684,7 +740,11 @@ func (a *app) bomTreeRowItem(r bomTreeRow, row ui.ListRow) {
 				a.bomBadge(r.Location, "neutral")
 			}
 			ui.Spacer()
-			ui.Text(fmt.Sprintf("%d/%d 满额", r.FullCount, r.LeafCount)).Style(a.stMeta())
+			if r.LeafCount == 0 && r.SurplusCount == 0 {
+				ui.Text("空组").Style(a.stMeta())
+			} else {
+				ui.Text(fmt.Sprintf("%d/%d 满额", r.FullCount, r.LeafCount)).Style(a.stMeta())
+			}
 			if r.ShortCount > 0 {
 				a.bomBadge(fmt.Sprintf("缺 %d", r.ShortCount), "danger")
 			}

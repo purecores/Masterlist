@@ -7,6 +7,7 @@ tool github.com/egoist/mygo/cmd/mygo
 require (
 	github.com/egoist/mygo v1.0.0-beta.16
 	github.com/go-ole/go-ole v1.3.0
+	github.com/kubai087/kubai-icons/packages/mygo v0.43.0
 	github.com/shakinm/xlsReader v0.9.12
 	github.com/xuri/excelize/v2 v2.11.1
 	golang.org/x/image v0.46.0
@@ -31,3 +32,5 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )
+
+replace github.com/kubai087/kubai-icons/packages/mygo => github.com/sunny0826/kubai-icons/packages/mygo v0.28.1-0.20261217102912-3b0616686650

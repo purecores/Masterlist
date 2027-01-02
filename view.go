@@ -7,6 +7,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/kubai087/kubai-icons/packages/mygo/line"
 )
 
 func (a *app) view() {
@@ -147,9 +148,7 @@ func (a *app) topNavBar() {
 		s.PaddingRight(func() float32 { return max(c.TitleBar().Get().Right+10, 144) }),
 	).Children(func() {
 		hrow(func() {
-			if ic := icon("layout-dashboard"); ic != nil {
-				ui.Icon(ic).Style(s.FontSize(15), s.TextColor(s.Palette.Accent))
-			}
+			line.LayoutDashboard().View(line.Options{Size: 15, Color: s.Palette.Accent})
 			ui.Text("Masterlist").Style(s.FontSize(13.5), s.FontWeight(600), s.LetterSpacing(-0.25), s.TextColor(s.Palette.Text), s.SingleLine(true))
 		}, s.Gap(7), s.Align(s.Center), s.NoShrink(true))
 
@@ -168,6 +167,7 @@ func (a *app) topNavBar() {
 			})
 
 			wbActive := func() bool { return !a.bom.activeSig.Get() && a.workbookSelSig.Get() >= 0 }
+			wbHov := ui.NewSignal(false)
 			wbBtn := navTab("原表", wbActive, func() {
 				a.closeBomWorkspace()
 				a.wbFilterSig.Set("")
@@ -185,10 +185,8 @@ func (a *app) topNavBar() {
 					}
 					return formatInt(len(a.booksSig.Get()))
 				}).Style(navCountStyle())
-				if ic := icon("chevron-down"); ic != nil {
-					ui.Icon(ic).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
-				}
-			})
+				line.ChevronDown().View(line.Options{Size: 10.5, Color: s.Palette.TextMuted, Hovered: wbHov.Get})
+			}).OnHover(func(in bool) { wbHov.Set(in) })
 			ui.Popover(wbBtn, a.wbPopOpenSig, a.workbookPopover, ui.Placement{Side: ui.SideBottom, Align: s.Center, Offset: 6})
 
 			ui.Show(func() bool { return a.extCountSig.Get() > 0 }, func() {
@@ -226,21 +224,20 @@ func (a *app) topNavBar() {
 
 		hrow(func() {
 			iconBtn("rotate-cw", "同步原表", func() { a.triggerSync(false) })
+			detailHov := ui.NewSignal(false)
 			ui.ButtonBase().Label("详情栏").Tooltip("详情栏").OnClick(func() {
 				on := !a.inspectorOpen
 				a.inspectorOpen, a.cfg.DetailPinned = on, on
 				a.inspectorSig.Set(on)
 				a.detailPinnedSig.Set(on)
 				_ = saveConfig(a.exeDir, a.cfg)
-			}).Style(stIconBtn, s.Background(func() s.Color {
+			}).OnHover(func(in bool) { detailHov.Set(in) }).Style(stIconBtn, s.Background(func() s.Color {
 				if a.detailPinnedSig.Get() || (a.inspectorSig.Get() && a.selectedIDSig.Get() != 0) {
 					return a.tk().Pill
 				}
 				return s.Transparent
 			})).Children(func() {
-				if ic := icon("columns-3"); ic != nil {
-					ui.Icon(ic).Style(s.FontSize(14))
-				}
+				line.Columns().View(line.Options{Size: 14, Color: s.Palette.TextMuted, Hovered: detailHov.Get})
 			})
 			iconBtn("settings", "设置", a.openDatasheetSettings)
 		}, s.Gap(2), s.Align(s.Center), s.NoShrink(true))
@@ -326,17 +323,16 @@ func (a *app) compactSheetStrip() {
 					a.sheetPillBtn(sh.Name, sh.Count, idx, a.sheetSel == idx)
 				}
 				if hidden > 0 {
+					moreHov := ui.NewSignal(false)
 					moreBtn := ui.ButtonBase().Label("更多工作表").OnClick(func() {
 						a.sheetFilterSig.Set("")
 						a.sheetPopOpenSig.Set(!a.sheetPopOpenSig.Peek())
-					}).Style(
+					}).OnHover(func(in bool) { moreHov.Set(in) }).Style(
 						s.Height(22), s.Padding(0, 8), s.Gap(3), s.Radius(6), s.Align(s.Center),
 						s.TextColor(s.Palette.Accent), s.Hover(s.Background(s.Palette.SurfaceHover)),
 					).Children(func() {
 						ui.Textf("+%d", hidden).Style(stMono, s.FontSize(10.5), s.FontWeight(600), s.SingleLine(true))
-						if ic := icon("chevron-down"); ic != nil {
-							ui.Icon(ic).Style(s.FontSize(9.5))
-						}
+						line.ChevronDown().View(line.Options{Size: 9.5, Color: s.Palette.Accent, Hovered: moreHov.Get})
 					})
 					ui.Popover(moreBtn, a.sheetPopOpenSig, a.sheetPopover, ui.Placement{Side: ui.SideBottom, Align: s.Start, Offset: 6})
 				}
@@ -349,11 +345,15 @@ func (a *app) compactSheetStrip() {
 			if len(b.Sheets) > 1 {
 				hrow(func() {
 					stepBtn := func(icName, lbl string, delta int) {
-						ui.ButtonBase().Label(lbl).Tooltip(lbl).OnClick(func() { a.stepSheet(delta) }).Style(
+						hov := ui.NewSignal(false)
+						ui.ButtonBase().Label(lbl).Tooltip(lbl).OnClick(func() { a.stepSheet(delta) }).
+							OnHover(func(in bool) { hov.Set(in) }).Style(
 							stSize(24, 24), s.Radius(6), stCenter, s.TextColor(s.Palette.TextMuted),
 							s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 						).Children(func() {
-							if ic := icon(icName); ic != nil {
+							if ic := kubaiLineIcon(icName); ic != nil {
+								ic.View(line.Options{Size: 12, Color: s.Palette.TextMuted, Hovered: hov.Get})
+							} else if ic := icon(icName); ic != nil {
 								ui.Icon(ic).Style(s.FontSize(12))
 							}
 						})

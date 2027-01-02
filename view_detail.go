@@ -6,6 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/kubai087/kubai-icons/packages/mygo/line"
 )
 
 // detailPanel renders the unified right detail sidebar organized into at most 4
@@ -87,17 +88,14 @@ func (a *app) detailHeader(p *Part) {
 					}).Style(stLink).Children(func() {
 						ui.Text("打开原表").Style(s.FontSize(11.5), s.FontWeight(500), s.SingleLine(true))
 					})
+					locHov := ui.NewSignal(false)
 					ui.ButtonBase().Label("定位原表").Tooltip("在文件夹中定位："+p.SourceFile).OnClick(func() {
 						a.locateExcelFile(p.SourceFile)
-					}).Style(
+					}).OnHover(func(in bool) { locHov.Set(in) }).Style(
 						stSize(22, 22), s.Radius(5), stCenter, s.TextColor(s.Palette.TextMuted),
 						s.Hover(s.Background(s.Palette.Selection), s.TextColor(s.Palette.Accent)),
 					).Children(func() {
-						if ic := icon("folder-open"); ic != nil {
-							ui.Icon(ic).Style(s.FontSize(12))
-						} else {
-							ui.Text("定位").Style(s.FontSize(11), s.FontWeight(500))
-						}
+						line.FolderOpen().View(line.Options{Size: 12, Color: s.Palette.TextMuted, Hovered: locHov.Get})
 					})
 				}
 				editLbl := "修改"

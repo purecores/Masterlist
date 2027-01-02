@@ -9,6 +9,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/kubai087/kubai-icons/packages/mygo/line"
 
 	"masterlist-native/bomdiff"
 )
@@ -169,17 +170,15 @@ func (a *app) bomFileStrip() {
 			return bomStyleShort(a.bom.bomA.SourceStyle)
 		}, func() bool { _ = a.bom.verSig.Get(); return a.bom.bomA != nil })
 
-		ui.ButtonBase().Label("交换 BOM A/B").Tooltip("交换 BOM A 与 BOM B").OnClick(a.bomSwap).Style(
+		swapHov := ui.NewSignal(false)
+		ui.ButtonBase().Label("交换 BOM A/B").Tooltip("交换 BOM A 与 BOM B").OnClick(a.bomSwap).
+			OnHover(func(in bool) { swapHov.Set(in) }).Style(
 			stSize(34, 34), s.Radius(func() float32 { return a.tk().ControlRadius }), stCenter, s.NoShrink(true),
 			s.Background(func() s.Color { return a.tk().Subtle }),
 			stBorder(1, s.Palette.Border), s.TextColor(s.Palette.TextMuted),
 			s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
 		).Children(func() {
-			if ic := icon("arrow-up-down"); ic != nil {
-				ui.Icon(ic).Style(s.FontSize(13))
-			} else {
-				ui.Text("⇄").Style(s.FontSize(12))
-			}
+			line.ArrowUpDown().View(line.Options{Size: 13, Color: s.Palette.TextMuted, Hovered: swapHov.Get})
 		})
 
 		filePill("B", "BOM B", func() string {
@@ -477,9 +476,10 @@ func (a *app) bomSubToolbar() {
 		})
 
 		// Algorithm & Filter Options Popover button
+		optHov := ui.NewSignal(false)
 		optBtn := ui.ButtonBase().Label("对比策略与筛选").OnClick(func() {
 			a.bom.optPopOpenSig.Set(!a.bom.optPopOpenSig.Peek())
-		}).Style(s.Dynamic(func() s.Attr {
+		}).OnHover(func(in bool) { optHov.Set(in) }).Style(s.Dynamic(func() s.Attr {
 			_ = a.bom.verSig.Get()
 			tk := a.tk()
 			active := a.bom.groupFilter != "" || a.bom.hideConfirmed
@@ -494,9 +494,14 @@ func (a *app) bomSubToolbar() {
 				s.Hover(s.Background(s.Palette.SurfaceHover)),
 			)
 		})).Children(func() {
-			if ic := icon("sliders-horizontal"); ic != nil {
-				ui.Icon(ic).Style(s.FontSize(13))
-			}
+			ui.Dynamic(func() {
+				_ = a.bom.verSig.Get()
+				col := s.Palette.Text
+				if a.bom.groupFilter != "" || a.bom.hideConfirmed {
+					col = s.Palette.Accent
+				}
+				line.Sliders().View(line.Options{Size: 13, Color: col, Hovered: optHov.Get})
+			})
 			ui.Text("策略").Style(s.FontSize(12), s.FontWeight(500), s.SingleLine(true))
 		})
 		ui.Popover(optBtn, a.bom.optPopOpenSig, a.bomOptionsPopover, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 6})

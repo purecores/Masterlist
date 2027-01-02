@@ -6,6 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/kubai087/kubai-icons/packages/mygo/line"
 )
 
 func (a *app) masterColumn() {
@@ -440,14 +441,13 @@ func (a *app) rowQuickActions(p *Part, compact bool) {
 		marginLeft = 10
 	}
 	hrow(func() {
+		copyHov := ui.NewSignal(false)
 		ui.ButtonBase().Label("复制").Tooltip("复制零件号").OnClick(func() {
 			if p.BHSNo != "" {
 				a.copyText(p.BHSNo)
 			}
-		}).Style(stCopyHover).Children(func() {
-			if ic := icon("copy"); ic != nil {
-				ui.Icon(ic).Style(s.FontSize(12))
-			}
+		}).OnHover(func(in bool) { copyHov.Set(in) }).Style(stCopyHover).Children(func() {
+			line.Copy().View(line.Options{Size: 12, Color: s.Palette.TextMuted, Hovered: copyHov.Get})
 		})
 		ui.Dynamic(func() {
 			_ = a.pdfVerSig.Get()
@@ -556,7 +556,8 @@ func (a *app) sortMenuBtn() {
 }
 
 func (a *app) toolMenuBtn(iconName string, labelFn func() string, activeFn func() bool, build func(*ui.Menu)) {
-	ui.ButtonBase().Label(labelFn).Menu(build).Style(s.Dynamic(func() s.Attr {
+	hov := ui.NewSignal(false)
+	ui.ButtonBase().Label(labelFn).Menu(build).OnHover(func(in bool) { hov.Set(in) }).Style(s.Dynamic(func() s.Attr {
 		tk := a.tk()
 		bg, bd, tx := tk.Pane, tk.Border, tk.Text
 		if activeFn() {
@@ -568,7 +569,15 @@ func (a *app) toolMenuBtn(iconName string, labelFn func() string, activeFn func(
 			s.Hover(s.Background(s.Palette.SurfaceHover)),
 		)
 	})).Children(func() {
-		if ic := icon(iconName); ic != nil {
+		if ic := kubaiLineIcon(iconName); ic != nil {
+			ui.Dynamic(func() {
+				col := s.Palette.Text
+				if activeFn() {
+					col = s.Palette.Accent
+				}
+				ic.View(line.Options{Size: 12, Color: col, Hovered: hov.Get})
+			})
+		} else if ic := icon(iconName); ic != nil {
 			ui.Icon(ic).Style(s.FontSize(12))
 		}
 		ui.Text(labelFn).Style(s.FontSize(12), s.FontWeight(500), s.SingleLine(true))

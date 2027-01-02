@@ -4,6 +4,7 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/kubai087/kubai-icons/packages/mygo/line"
 )
 
 func stBorder(w float32, c s.Color) s.Attr { return s.Of(s.BorderWidth(w), s.BorderColor(c)) }
@@ -204,9 +205,45 @@ func (a *app) applyGlassMaterial(el ui.Element, interactive bool) ui.Element {
 	})
 }
 
+func kubaiLineIcon(name string) *line.Icon {
+	switch name {
+	case "layout-dashboard":
+		return line.LayoutDashboard()
+	case "rotate-cw":
+		return line.RotateCw()
+	case "columns-3":
+		return line.Columns()
+	case "settings":
+		return line.Settings()
+	case "sliders-horizontal":
+		return line.Sliders()
+	case "arrow-up-down":
+		return line.ArrowUpDown()
+	case "chevron-down":
+		return line.ChevronDown()
+	case "chevron-left":
+		return line.ChevronLeft()
+	case "chevron-right":
+		return line.ChevronRight()
+	case "copy":
+		return line.Copy()
+	case "folder-open":
+		return line.FolderOpen()
+	case "x":
+		return line.X()
+	default:
+		return nil
+	}
+}
+
 func iconBtn(name, label string, onClick func()) ui.Element {
-	return ui.ButtonBase().Label(label).Tooltip(label).OnClick(onClick).Style(stIconBtn).Children(func() {
-		if ic := icon(name); ic != nil {
+	hov := ui.NewSignal(false)
+	return ui.ButtonBase().Label(label).Tooltip(label).OnClick(onClick).
+		OnHover(func(in bool) { hov.Set(in) }).
+		Style(stIconBtn).Children(func() {
+		if ic := kubaiLineIcon(name); ic != nil {
+			ic.View(line.Options{Size: 14, Color: s.Palette.TextMuted, Hovered: hov.Get})
+		} else if ic := icon(name); ic != nil {
 			ui.Icon(ic).Style(s.FontSize(14))
 		}
 	})
